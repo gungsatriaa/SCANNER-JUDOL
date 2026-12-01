@@ -51,6 +51,8 @@ def region(text, domain=""):
     t = text.lower()
     hits = set(INDO_TEXT_RE.findall(t))
     words = INDO_WORDS & set(re.findall(r"[a-z]+", t))  # bahasa Indonesia, untuk halaman berbentuk tulisan
+    if domain.endswith(".my") or re.search(r"malaysia|\bmyr\b|\brm ?\d", t):  # bahasa Melayu mirip, tapi sasarannya Malaysia
+        return "global"
     return "indo" if len(hits) >= 3 or len(words) >= 6 or domain.endswith(".id") else "global"
 
 
@@ -316,4 +318,5 @@ if __name__ == "__main__":
     assert region("Slot gacor deposit QRIS DANA min Rp 10.000") == "indo" and region("Welcome bonus 200 free spins EUR") == "global"
     assert region("Judi online yang populer dan mudah untuk pemula, dengan fitur dari kami, anda bisa main") == "indo"
     assert region("Casino Zeus online: sports betting and online casino with welcome bonus") == "global"
+    assert region("Platform judi online terbaik Malaysia, deposit RM 10 untuk anda dan kami yang", "samurai88.my") == "global"
     asyncio.run(main())
