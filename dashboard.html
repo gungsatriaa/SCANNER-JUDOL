@@ -281,7 +281,7 @@ function renderState(){
   $("bar").innerHTML = [...order, "checking"].map(k => `<span style="width:${(c[k]||0)/total*100}%;background:${STATUS[k].color}"></span>`).join("");
   $("legend").innerHTML = ["valid", ...order, "removed"].map(k => `<button aria-pressed="${view.status===k}" data-s="${k}">
       <i class="dot" style="background:${STATUS[k].color}"></i><b>${(c[k]||0).toLocaleString("id-ID")}</b>${STATUS[k].label}${
-      k === "valid" ? ` (${(c.valid_indo||0).toLocaleString("id-ID")} Indonesia)` : ""}</button>`).join("")
+      k === "valid" ? ` (${(c.valid_indo||0).toLocaleString("id-ID")} Indonesia${c.unlabeled ? `, ${c.unlabeled.toLocaleString("id-ID")} online menunggu label` : ""})` : ""}</button>`).join("")
     + `<button aria-pressed="${view.status==='all'}" data-s="all"><b>${["online","blocked","offline"].reduce((a,k)=>a+(c[k]||0),0).toLocaleString("id-ID")}</b>Semua yang sudah dicek</button>`;
   $("sub").textContent = S.komdigi_updated
     ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}.`

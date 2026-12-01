@@ -31,6 +31,7 @@ BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 100))
 BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
 RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 15))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
+RECHECK_CONCURRENCY = int(os.environ.get("RECHECK_CONCURRENCY", 10))  # tab terpisah untuk cek ulang & pemberian label
 QUEUE_MAX = int(os.environ.get("QUEUE_MAX", 40_000))
 KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
 KOMDIGI_DB = DATA / "komdigi.db"
@@ -278,14 +279,20 @@ async def auto_loop():
         await asyncio.sleep(max(5, state["next_auto"] - time.time()))
 
 
+UNLABELED = "status='online' AND (kind IS NULL OR region IS NULL)"
+
+
 async def recheck_loop():
-    sem = asyncio.Semaphore(CONCURRENCY)
+    # worker sendiri, jalan bersamaan dengan batch: situs online yang belum berlabel dulu (pola Indonesia paling depan),
+    # lalu cek ulang rutin tiap RECHECK_MIN menit
+    sem = asyncio.Semaphore(RECHECK_CONCURRENCY)
     while True:
-        await asyncio.sleep(60)
-        if batch_lock.locked():
-            continue
-        due = [r[0] for r in db.execute("SELECT domain FROM sites WHERE status='online' AND last_checked < ? "
-                                        "ORDER BY last_checked LIMIT ?", (time.time() - RECHECK_MIN * 60, CONCURRENCY * 3))]  # ~30 situs/menit
+        due = [r[0] for r in db.execute(
+            f"SELECT domain FROM sites WHERE status='online' AND ((kind IS NULL OR region IS NULL) OR last_checked < ?) "
+            f"ORDER BY ({UNLABELED}) DESC, indo_hint DESC, last_checked LIMIT ?",
+            (time.time() - RECHECK_MIN * 60, RECHECK_CONCURRENCY * 3))]
+        if not due:
+            await asyncio.sleep(20); continue
         await asyncio.gather(*(check_one(app.state.browser, d, sem) for d in due), return_exceptions=True)
 
 
@@ -323,6 +330,7 @@ def api_state():
     counts = dict(db.execute("SELECT status, COUNT(*) FROM sites GROUP BY status").fetchall())
     counts["pending"] = queue_size()
     counts["valid"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID}").fetchone()[0]
+    counts["unlabeled"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {UNLABELED}").fetchone()[0]
     counts["valid_indo"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID} AND region='indo'").fetchone()[0]
     bid = state["batch"] or (db.execute("SELECT MAX(id) FROM batches").fetchone()[0])
     cells = [dict(r) for r in db.execute("SELECT domain, status FROM sites WHERE batch_id=? ORDER BY domain", (bid,))] if bid else []
@@ -332,7 +340,7 @@ def api_state():
     return {"counts": counts, "running": state["batch"], "batch_id": bid, "cells": cells, "batches": batches,
             "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
             "batch_size": BATCH_SIZE, "now": time.time(), "queue_max": QUEUE_MAX,
-            "discovery_paused": PAUSE_FLAG.exists(), "concurrency": CONCURRENCY,
+            "discovery_paused": PAUSE_FLAG.exists(), "concurrency": CONCURRENCY + RECHECK_CONCURRENCY,
             "inflight": sorted(inflight.items(), key=lambda x: x[1])}
 
 
