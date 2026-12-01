@@ -5,7 +5,7 @@
 - Antrean    : maksimal QUEUE_MAX link; kalau penuh, pencarian dijeda sampai antrean habis
 - Realtime   : dashboard menerima perubahan lewat Server-Sent Events (/api/stream)
 - Komdigi    : daftar trustpositif diunduh tiap hari ke komdigi.db, domain baru langsung dicocokkan
-- Recheck    : situs yang masih online dicek ulang tiap RECHECK_MIN menit saat tidak ada batch berjalan
+- Label      : worker terpisah memberi label situs online baru; situs valid hanya dicek ulang lewat tombol "Cek semua link"
 Jalankan (1 worker saja, karena worker latar ada di dalam proses): uvicorn app:app --host 127.0.0.1 --port 8000
 """
 import asyncio, csv, io, ipaddress, json, os, secrets, sqlite3, time
@@ -29,9 +29,8 @@ DATA = Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))); (DATA
 PASSWORD = os.environ.get("ADMIN_PASSWORD") or exit("Isi ADMIN_PASSWORD di .env")
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 100))
 BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
-RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 15))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
-RECHECK_CONCURRENCY = int(os.environ.get("RECHECK_CONCURRENCY", 10))  # tab terpisah untuk cek ulang & pemberian label
+RECHECK_CONCURRENCY = int(os.environ.get("RECHECK_CONCURRENCY", 20))  # tab terpisah: online -> valid (pemberian label) & "Cek semua link"
 QUEUE_MAX = int(os.environ.get("QUEUE_MAX", 40_000))
 KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
 KOMDIGI_DB = DATA / "komdigi.db"
@@ -67,7 +66,9 @@ KIND = "COALESCE(kind_manual, kind)"  # penilaian panitia menang atas klasifikas
 # link valid = situs judi (bukan artikel/blog) yang masih online, belum di trustpositif, atau dikonfirmasi manual
 VALID = f"status='online' AND komdigi=0 AND ({KIND}='judi' OR manual='online')"
 
-log, state = [], {"next_auto": 0, "batch": None, "komdigi_updated": None, "cursor": 0}
+log, state = [], {"next_auto": 0, "batch": None, "komdigi_updated": None, "cursor": 0,
+                  "recheck": {"total": 0, "done": 0, "started": 0, "running": False}}
+recheck_queue = []  # domain yang diminta dicek ulang lewat tombol "Cek semua link"
 batch_lock = asyncio.Lock()
 JOBS = ([("urlscan", q) for q in js.QUERIES] + [("bing", q) for q in js.BING_QUERIES]
         + [("crtsh", w) for w in js.CRTSH_WORDS])
@@ -283,17 +284,22 @@ UNLABELED = "status='online' AND (kind IS NULL OR region IS NULL)"
 
 
 async def recheck_loop():
-    # worker sendiri, jalan bersamaan dengan batch: situs online yang belum berlabel dulu (pola Indonesia paling depan),
-    # lalu cek ulang rutin tiap RECHECK_MIN menit
-    sem = asyncio.Semaphore(RECHECK_CONCURRENCY)
+    # worker sendiri, jalan bersamaan dengan batch. Situs valid TIDAK dicek ulang otomatis;
+    # yang dikerjakan: permintaan "Cek semua link" dulu, lalu memberi label situs online baru (pola Indonesia di depan)
+    sem, rc = asyncio.Semaphore(RECHECK_CONCURRENCY), state["recheck"]
     while True:
-        due = [r[0] for r in db.execute(
-            f"SELECT domain FROM sites WHERE status='online' AND ((kind IS NULL OR region IS NULL) OR last_checked < ?) "
-            f"ORDER BY ({UNLABELED}) DESC, indo_hint DESC, last_checked LIMIT ?",
-            (time.time() - RECHECK_MIN * 60, RECHECK_CONCURRENCY * 3))]
+        if recheck_queue:
+            due = recheck_queue[:RECHECK_CONCURRENCY * 3]; del recheck_queue[:len(due)]
+        else:
+            if rc["running"]:
+                rc["running"] = False; note(f"Cek semua link selesai: {rc['total']} link dicek ulang")
+            due = [r[0] for r in db.execute(f"SELECT domain FROM sites WHERE {UNLABELED} ORDER BY indo_hint DESC LIMIT ?",
+                                            (RECHECK_CONCURRENCY * 3,))]
         if not due:
             await asyncio.sleep(20); continue
         await asyncio.gather(*(check_one(app.state.browser, d, sem) for d in due), return_exceptions=True)
+        if rc["running"]:
+            rc["done"] += len(due); changed()
 
 
 @asynccontextmanager
@@ -476,7 +482,22 @@ def links_txt():
 def api_entries():
     sent = dict(db.execute("SELECT host, at FROM sent").fetchall())
     return {"unsent": [u for h, u in valid_entries().items() if h not in sent],
-            "sent": [dict(r) for r in db.execute("SELECT url, at FROM sent ORDER BY at DESC, url")]}
+            "sent": [dict(r) for r in db.execute("SELECT url, at FROM sent ORDER BY at DESC, url")],
+            "recheck": state["recheck"] | {"now": time.time()}}
+
+
+@app.post("/api/recheck-valid")
+def api_recheck_valid():
+    rc = state["recheck"]
+    if rc["running"]:
+        raise HTTPException(409, "Pengecekan masih berjalan. Tunggu sampai selesai.")
+    sent = {h for (h,) in db.execute("SELECT host FROM sent")}
+    # hanya link yang belum dikirim: yang sudah dikirim tidak perlu dinilai ulang
+    recheck_queue[:] = [d for d, u in db.execute(f"SELECT domain, url FROM sites WHERE {VALID} ORDER BY region='indo' DESC")
+                        if (urlparse(u).hostname or d).removeprefix("www.") not in sent]
+    rc.update(total=len(recheck_queue), done=0, started=time.time(), running=bool(recheck_queue))
+    note(f"Cek semua link dimulai: {rc['total']} link")
+    return rc
 
 
 @app.post("/api/sent")

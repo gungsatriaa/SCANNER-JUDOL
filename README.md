@@ -71,9 +71,8 @@ journalctl -u judol -f      # lihat log
 | `URLSCAN_API_KEY` | kosong | sangat disarankan; tanpa ini urlscan cepat kena limit |
 | `BATCH_SIZE` | 100 | jumlah link per batch |
 | `BATCH_MIN` | 5 | jarak batch otomatis (menit) |
-| `RECHECK_MIN` | 15 | situs yang masih online dicek ulang tiap sekian menit |
 | `CONCURRENCY` | 10 | jumlah browser tab paralel; turunkan ke 5 kalau RAM 2 GB |
-| `RECHECK_CONCURRENCY` | 10 | tab terpisah untuk memberi label dan cek ulang situs online, jalan bersamaan dengan batch. Total tab = `CONCURRENCY` + `RECHECK_CONCURRENCY` |
+| `RECHECK_CONCURRENCY` | 20 | tab terpisah untuk memberi label situs online baru dan menjalankan tombol "Cek semua link", jalan bersamaan dengan batch. Total tab = `CONCURRENCY` + `RECHECK_CONCURRENCY` |
 | `QUEUE_MAX` | 40000 | batas link di antrean; kalau penuh, pencarian dijeda sampai antrean habis (link manual tetap diterima) |
 
 Query pencarian dan kata kunci skor ada di `judol_scanner.py` (`QUERIES`, `BING_QUERIES`, `CRTSH_WORDS`, `KEYWORDS`, `MIN_SCORE`).

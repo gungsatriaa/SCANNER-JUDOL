@@ -22,6 +22,11 @@ p{margin:0;color:var(--muted);max-width:68ch}
 .summary{display:flex;gap:28px;flex-wrap:wrap;align-items:baseline;margin:22px 0 6px}
 .summary b{font-size:1.6rem;color:var(--ink)}
 .summary a{margin-left:auto;padding:8px 14px;border:1px solid var(--ink);border-radius:3px;text-decoration:none;font-weight:600}
+.check{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:14px 0 4px;padding:12px 16px;background:var(--sheet);border-radius:8px}
+.check button{padding:9px 16px;border:1px solid var(--ink);border-radius:3px;background:none;font:inherit;font-weight:700;cursor:pointer}
+.check button:disabled{opacity:.5;cursor:progress}
+.check span{color:var(--muted)}
+.check progress{flex:1;min-width:160px;height:8px;accent-color:var(--blocked)}
 .group{background:var(--sheet);border-radius:8px;padding:14px 16px;margin-top:12px;display:grid;grid-template-columns:1fr auto;gap:10px 16px;align-items:start}
 .group h3{margin:0;font-size:.95rem}
 .group ol{grid-column:1/-1;margin:0;padding-left:2.4em;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);
@@ -50,6 +55,11 @@ p{margin:0;color:var(--muted);max-width:68ch}
     <span><b id="n-sent">…</b> sudah disalin</span>
     <a href="/links.txt" download="link_judol.txt">Unduh semua (.txt)</a>
   </div>
+  <div class="check">
+    <button id="recheck">Cek semua link</button>
+    <span id="recheck-text">Buka ulang semua link yang belum dikirim untuk memastikan masih online dan masih situs judi. Link yang sudah mati atau diblokir otomatis keluar dari daftar.</span>
+    <progress id="recheck-bar" max="1" value="0" hidden></progress>
+  </div>
 
   <div id="unsent"></div>
   <h2>Sudah disalin</h2>
@@ -72,8 +82,18 @@ const list = urls => `<ol>${urls.map(u => `<li>${esc(u)}</li>`).join("")}</ol>`;
 
 async function load(){
   const r = await fetch("/api/entries", {cache: "no-store"});
-  if (!r.ok) { $("unsent").innerHTML = `<div class="empty">Gagal memuat (server menjawab ${r.status}).</div>`; return; }
-  const d = await r.json();
+  if (!r.ok) { clearTimeout(load._t); load._t = setTimeout(load, 30000); $("unsent").innerHTML = `<div class="empty">Gagal memuat (server menjawab ${r.status}).</div>`; return; }
+  const d = await r.json(), rc = d.recheck;
+  $("recheck").disabled = rc.running;
+  $("recheck-bar").hidden = !rc.running;
+  if (rc.running) {
+    const el = rc.now - rc.started, eta = rc.done ? el / rc.done * (rc.total - rc.done) : 0;
+    $("recheck-bar").max = rc.total; $("recheck-bar").value = rc.done;
+    $("recheck-text").textContent = `Mengecek ${rc.done} dari ${rc.total} link` + (rc.done ? `, sekitar ${Math.ceil(eta / 60)} menit lagi.` : "…");
+  } else if (rc.total) {
+    $("recheck-text").textContent = `Pengecekan terakhir selesai: ${rc.total} link dicek ulang. Daftar di bawah sudah hanya berisi yang masih valid.`;
+  }
+  clearTimeout(load._t); load._t = setTimeout(load, rc.running ? 3000 : 30000);  // lebih sering saat pengecekan berjalan
   $("n-unsent").textContent = d.unsent.length.toLocaleString("id-ID");
   $("n-sent").textContent = d.sent.length.toLocaleString("id-ID");
   $("unsent").innerHTML = chunks(d.unsent, SIZE).map((g, i) => `<section class="group" data-urls="${esc(g.join("\n"))}">
@@ -95,8 +115,14 @@ document.addEventListener("click", async e => {
                 : `${urls.split("\n").length} link tersalin. Tempel di form submit.`);
   load();
 });
-load();
-setInterval(() => { if (!document.hidden) load(); }, 30000);  // link baru dari batch berikutnya ikut muncul
+$("recheck").onclick = async () => {
+  $("recheck").disabled = true;
+  const r = await fetch("/api/recheck-valid", {method: "POST"});
+  const d = await r.json().catch(() => ({}));
+  toast(r.ok ? (d.total ? `Mengecek ulang ${d.total} link.` : "Tidak ada link yang perlu dicek.") : d.detail || "Gagal memulai pengecekan.");
+  load();
+};
+load();  // memuat ulang sendiri: tiap 3 detik saat pengecekan berjalan, tiap 30 detik selain itu
 </script>
 </body>
 </html>
