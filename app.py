@@ -8,7 +8,7 @@
 - Recheck    : situs yang masih online dicek ulang tiap RECHECK_MIN menit saat tidak ada batch berjalan
 Jalankan (1 worker saja, karena worker latar ada di dalam proses): uvicorn app:app --host 127.0.0.1 --port 8000
 """
-import asyncio, csv, io, json, os, secrets, sqlite3, time
+import asyncio, csv, io, ipaddress, json, os, secrets, sqlite3, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -417,15 +417,35 @@ def links_page():
     return FileResponse(Path(__file__).with_name("links.html"))
 
 
+def entry_ok(u):
+    """Syarat entri lomba: http/https, tanpa port, tanpa user/password, bukan IP/localhost, maks 300 karakter."""
+    try:
+        p = urlparse(u)
+        if p.port or p.username or p.password or len(u) > 300 or p.scheme not in ("http", "https"):
+            return False
+        ipaddress.ip_address(p.hostname.strip("[]"))
+        return False  # host berupa alamat IP
+    except ValueError:  # bukan IP (atau port tidak sah, yang tertangkap di sini juga)
+        return bool(p.hostname) and "." in p.hostname and p.hostname != "localhost" and ":" not in u.split("//", 1)[1].split("/")[0]
+    except Exception:
+        return False
+
+
+assert entry_ok("https://slot88.com/daftar") and entry_ok("http://a.pages.dev/")
+assert not any(map(entry_ok, ["https://1.2.3.4/", "https://x.com:8080/", "https://u:p@x.com/", "http://localhost/",
+                              "ftp://x.com/", "https://x.com/" + "a" * 300, "https://[::1]/"]))
+
+
 @app.get("/links.txt")
 def links_txt():
-    out = {}  # dict menjaga urutan sekaligus membuang baris kembar
+    out = {}  # satu entri per domain (www.x.com = x.com), agar tidak dihitung duplikat
     for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY score DESC"):
-        out.setdefault(url, None)
         f = urlparse(final or "")
-        if f.hostname and f.hostname.removeprefix("www.") != (urlparse(url).hostname or "").removeprefix("www."):
-            out.setdefault(f"{f.scheme}://{f.hostname}/", None)  # domain tujuan pengalihan juga perlu diblokir
-    return Response("\n".join(out) + "\n", media_type="text/plain; charset=utf-8")
+        # link temuan apa adanya (isi judi bisa di path tertentu), lalu domain tujuan pengalihan yang juga perlu diblokir
+        for u in (url, f"{f.scheme}://{f.hostname}/" if f.hostname else ""):
+            if u and entry_ok(u):
+                out.setdefault(urlparse(u).hostname.removeprefix("www."), u)
+    return Response("\n".join(out.values()) + "\n", media_type="text/plain; charset=utf-8")
 
 
 @app.post("/api/add")
