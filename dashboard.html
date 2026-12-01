@@ -62,9 +62,20 @@ aside{position:sticky;top:20px;display:flex;flex-direction:column;gap:28px}
 .panel p{margin:0;color:var(--muted);font-size:.9rem}
 .grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin:18px 0}
 .cell{aspect-ratio:1;border-radius:2px;background:var(--line)}
-.cell.checking{background:var(--checking);animation:pulse 1.1s ease-in-out infinite alternate}
+.cell.waiting{background:#C9D6EA}
+.cell.open{background:var(--checking);animation:pulse 1.1s ease-in-out infinite alternate}
+.facts{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:14px 0 0;font-size:.9rem}
+.facts dt{color:var(--muted)}
+.facts dd{margin:0;text-align:right;font-weight:600}
+.key{display:flex;flex-wrap:wrap;gap:4px 12px;margin:-8px 0 14px;font-size:.78rem;color:var(--muted)}
+.key i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.inflight{margin:0 0 14px;font-size:.82rem}
+.inflight b{display:block;margin-bottom:4px;font-size:.86rem}
+.inflight ul{list-style:none;margin:0;padding:0;max-height:150px;overflow:auto}
+.inflight li{display:flex;justify-content:space-between;gap:8px;padding:2px 0;color:var(--muted)}
+.inflight li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
 @keyframes pulse{from{opacity:.35}to{opacity:1}}
-@media (prefers-reduced-motion:reduce){.cell.checking{animation:none}.bar span{transition:none}}
+@media (prefers-reduced-motion:reduce){.cell.open{animation:none}.bar span{transition:none}}
 .request{width:100%;padding:12px;border:0;border-radius:var(--radius-s);background:var(--online);color:#fff;
   font-weight:700;font-size:1rem;cursor:pointer}
 .request:hover:not(:disabled){background:#A51628}
@@ -159,8 +170,12 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
       <section class="panel" aria-live="polite">
         <h2 id="batch-title">Batch</h2>
         <p id="batch-text">Belum ada batch.</p>
+        <dl class="facts" id="facts"></dl>
         <div class="grid" id="cells" aria-hidden="true"></div>
-        <button class="request" id="request">Ambil 50 link sekarang</button>
+        <div class="key"><span><i style="background:var(--checking)"></i>sedang dibuka</span><span><i style="background:#C9D6EA"></i>menunggu giliran</span>
+          <span><i style="background:var(--online)"></i>online</span><span><i style="background:var(--blocked)"></i>diblokir</span><span><i style="background:var(--offline)"></i>offline</span></div>
+        <div class="inflight" id="inflight"></div>
+        <button class="request" id="request">Ambil link sekarang</button>
         <p class="next" id="next"></p>
       </section>
 
@@ -220,15 +235,22 @@ const STATUS = {
 };
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ago = (t, now = Date.now()/1000) => {
+let clockOffset = 0;  // selisih jam server dan jam browser, agar hitungan waktu akurat
+const nowS = () => Date.now()/1000 + clockOffset;
+const dur = sec => { sec = Math.max(0, Math.round(sec)); const m = Math.floor(sec/60), d = sec%60;
+  return m ? `${m} menit ${d} detik` : `${d} detik`; };
+const ago = (t, now = nowS()) => {
   if (!t) return "belum pernah";
-  const m = Math.floor((now - t) / 60);
-  if (m < 1) return "baru saja";
+  const sec = Math.floor(now - t), m = Math.floor(sec / 60);
+  if (sec < 5) return "baru saja";
+  if (m < 1) return `${sec} detik lalu`;
   if (m < 60) return `${m} menit lalu`;
   if (m < 1440) return `${Math.floor(m/60)} jam lalu`;
   return `${Math.floor(m/1440)} hari lalu`;
 };
 const clock = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit"});
+const clockS = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+let lastUpdate = 0;
 const view = {status:"online", q:"", min:15, batch:0, page:1};
 let S = null;
 
@@ -254,32 +276,58 @@ function renderState(){
   $("paused").style.display = S.discovery_paused ? "block" : "none";
   $("paused").textContent = `Antrean sudah mencapai batas ${S.queue_max.toLocaleString("id-ID")} link, jadi pencarian link baru dijeda. `
     + `Pencarian lanjut otomatis setelah semua link di antrean selesai dicek. Link yang ditambahkan manual tetap diterima.`;
-  const done = S.cells.filter(x => x.status !== "checking").length;
   const b = S.batches.find(x => x.id === S.batch_id);
   $("batch-title").textContent = S.batch_id ? `Batch #${S.batch_id}` : "Batch";
-  $("batch-text").textContent = S.running
-    ? `Mengecek status dan mengambil screenshot: ${done} dari ${S.cells.length} selesai.`
-    : b ? `Selesai pukul ${clock(b.finished || b.started)}. ${b.online} dari ${b.total} masih online.` : "Belum ada batch. Tekan tombol untuk mulai.";
-  const cells = S.cells.slice(0, S.batch_size);
-  $("cells").innerHTML = Array.from({length:S.batch_size}, (_, i) => {
-    const x = cells[i];
-    return `<span class="cell ${x?.status==='checking'?'checking':''}" title="${esc(x?.domain||'')}" style="${x && x.status!=='checking' ? `background:${STATUS[x.status]?.color}` : ''}"></span>`;
+  const open = new Set(S.inflight.map(([d]) => d));
+  const n = Math.max(S.batch_size, S.cells.length);
+  $("cells").innerHTML = Array.from({length:n}, (_, i) => {
+    const x = S.cells[i];
+    const cls = !x ? "" : x.status !== "checking" ? "" : open.has(x.domain) ? "open" : "waiting";
+    return `<span class="cell ${cls}" title="${esc(x?.domain||'')}" style="${x && x.status!=='checking' ? `background:${STATUS[x.status]?.color}` : ''}"></span>`;
   }).join("");
+  $("inflight").innerHTML = S.inflight.length ? `<b>Sedang dibuka sekarang (${S.inflight.length} dari maksimal ${S.concurrency} sekaligus)</b>
+    <ul>${S.inflight.map(([d,t]) => `<li><span>${esc(d)}</span><span data-since="${t}"></span></li>`).join("")}</ul>` : "";
+  renderBatchTimes();
   $("request").disabled = !!S.running;
   $("request").textContent = S.running ? "Sedang mengecek…" : `Ambil ${S.batch_size} link sekarang`;
   tickNext();
 
   $("history").innerHTML = S.batches.map(x => `<li><button aria-pressed="${view.batch===x.id}" data-b="${x.id}">
       <span>#${x.id}</span><span class="when">${clock(x.started)}, ${x.trigger==="auto"?"otomatis":"manual"}</span>
-      <span>${x.finished ? `${x.online}/${x.total} online` : "berjalan"}</span></button></li>`).join("") || `<li class="meta">Belum ada.</li>`;
+      <span>${x.finished ? `${x.online}/${x.total} online, ${dur(x.finished - x.started)}` : "berjalan"}</span></button></li>`).join("") || `<li class="meta">Belum ada.</li>`;
   $("log").innerHTML = S.log.map(([t,m]) => `<li><span>${clock(t)}</span><span>${esc(m)}</span></li>`).join("");
+}
+
+function renderBatchTimes(){
+  const b = S.batches.find(x => x.id === S.batch_id), now = nowS();
+  if (!b) { $("batch-text").textContent = "Belum ada batch. Tekan tombol untuk mulai."; $("facts").innerHTML = ""; return; }
+  const done = S.cells.filter(x => x.status !== "checking").length, total = S.cells.length || b.total;
+  const online = S.cells.filter(x => x.status === "online").length;
+  const row = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
+  if (S.running) {
+    const el = now - b.started, per = done ? el / done : 0;
+    $("batch-text").textContent = `Mengecek status dan mengambil screenshot. ${done} dari ${total} link selesai.`;
+    $("facts").innerHTML = row("Mulai", clockS(b.started)) + row("Sudah berjalan", dur(el))
+      + row("Kecepatan", done ? `${(per).toFixed(1).replace(".", ",")} detik per link` : "menghitung…")
+      + row("Perkiraan selesai", done ? `${dur(per * (total - done))} lagi` : "menghitung…")
+      + row("Sejauh ini online", `${online} link`);
+  } else {
+    $("batch-text").textContent = `Selesai. ${b.online} dari ${b.total} link masih online.`;
+    $("facts").innerHTML = row("Mulai", clockS(b.started)) + row("Selesai", clockS(b.finished || b.started))
+      + row("Lama proses", dur((b.finished || b.started) - b.started)) + row("Dipicu", b.trigger === "auto" ? "otomatis" : "tombol manual");
+  }
 }
 
 function tickNext(){
   if (!S) return;
-  if (S.running) { $("next").textContent = ""; return; }
-  const s = Math.max(0, Math.round(S.next_auto - Date.now()/1000));
-  $("next").textContent = `Batch otomatis berikutnya dalam ${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
+  const now = nowS();
+  if (S.running) renderBatchTimes();
+  $("next").textContent = S.running ? "Batch otomatis berikutnya dimulai setelah batch ini selesai."
+    : `Batch otomatis berikutnya pukul ${clock(S.next_auto)}, ${dur(S.next_auto - now)} lagi.`;
+  document.querySelectorAll("[data-since]").forEach(el => el.textContent = dur(now - el.dataset.since));
+  document.querySelectorAll("[data-ago]").forEach(el => el.textContent = `Dicek ${ago(+el.dataset.ago, now)}`);
+  if (lastUpdate) $("live").lastElementChild.textContent = $("live").classList.contains("on")
+    ? `Langsung, diperbarui ${ago(lastUpdate, Date.now()/1000)}` : "Menyambung ulang…";
 }
 
 function rowHTML(r){
@@ -303,7 +351,7 @@ function rowHTML(r){
       ${r.komdigi ? `<span class="tag">Ada di daftar Komdigi</span>` : ""}
       ${r.manual ? `<span class="tag manual">Dikonfirmasi manual</span>` : ""}
       <span class="score">${r.score}<small> skor</small></span>
-      <span class="meta">Dicek ${ago(r.last_checked)}</span>
+      <span class="meta" ${r.last_checked ? `data-ago="${r.last_checked}"` : ""}>Dicek ${ago(r.last_checked)}</span>
       <span class="meta">Sumber: ${esc(r.source)}</span>
       <button class="recheck" data-check="${esc(r.domain)}">Cek ulang</button>
     </div>
@@ -324,7 +372,7 @@ async function loadSites(append=false){
 }
 
 async function refresh(){
-  try { S = await api("/api/state"); renderState(); }
+  try { S = await api("/api/state"); clockOffset = S.now - Date.now()/1000; lastUpdate = Date.now()/1000; renderState(); }
   catch(e){ $("sub").textContent = `Tidak bisa menghubungi server: ${e.message}`; }
 }
 
@@ -343,7 +391,8 @@ function scheduleList(){  // muat ulang daftar paling sering 1x per 1,5 detik, d
 function connect(){
   es = new EventSource("/api/stream");
   es.onopen = () => setLive(true);
-  es.onmessage = e => { S = JSON.parse(e.data); renderState(); setLive(true); scheduleList(); };
+  es.onmessage = e => { S = JSON.parse(e.data); clockOffset = S.now - Date.now()/1000; lastUpdate = Date.now()/1000;
+                        renderState(); setLive(true); scheduleList(); };
   es.onerror = () => setLive(false);  // EventSource menyambung ulang sendiri
 }
 

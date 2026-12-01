@@ -1,6 +1,6 @@
 # Judol Monitor
 
-Dashboard yang tiap 5 menit mengambil 50 link judi online baru, mengecek apakah masih online, mengambil screenshot sebagai bukti, dan menyiapkan daftar CSV untuk diajukan ke Komdigi. Panitia juga bisa menekan tombol **Ambil 50 link sekarang** kapan saja.
+Dashboard yang tiap 5 menit mengambil 100 link judi online baru, mengecek apakah masih online, mengambil screenshot sebagai bukti, dan menyiapkan daftar CSV untuk diajukan ke Komdigi. Panitia juga bisa menekan tombol **Ambil 100 link sekarang** kapan saja.
 
 ## Sumber link
 
@@ -12,7 +12,7 @@ Dashboard yang tiap 5 menit mengambil 50 link judi online baru, mengecek apakah 
 | HaGeZi gambling list | Blocklist judi yang dirawat aktif, disaring ke pola nama judol Indonesia | tiap hari |
 | Manual | Link yang ditempel panitia di dashboard | langsung masuk antrean (prioritas tertinggi) |
 
-Daftar resmi **trustpositif Komdigi** (~10 juta domain) diunduh tiap hari. Domain yang sudah ada di sana langsung ditandai *Sudah diblokir* dan tidak memakan jatah 50 link per batch.
+Daftar resmi **trustpositif Komdigi** (~10 juta domain) diunduh tiap hari. Domain yang sudah ada di sana langsung ditandai *Sudah diblokir* dan tidak memakan jatah 100 link per batch.
 
 ## Deploy di aaPanel (tanpa Docker)
 
@@ -69,7 +69,7 @@ journalctl -u judol -f      # lihat log
 |---|---|---|
 | `ADMIN_PASSWORD` | wajib | password dashboard |
 | `URLSCAN_API_KEY` | kosong | sangat disarankan; tanpa ini urlscan cepat kena limit |
-| `BATCH_SIZE` | 50 | jumlah link per batch |
+| `BATCH_SIZE` | 100 | jumlah link per batch |
 | `BATCH_MIN` | 5 | jarak batch otomatis (menit) |
 | `RECHECK_MIN` | 15 | situs yang masih online dicek ulang tiap sekian menit |
 | `CONCURRENCY` | 10 | jumlah browser tab paralel; turunkan ke 5 kalau RAM 2 GB |

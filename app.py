@@ -27,7 +27,7 @@ import judol_scanner as js
 
 DATA = Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))); (DATA / "screenshots").mkdir(parents=True, exist_ok=True)
 PASSWORD = os.environ.get("ADMIN_PASSWORD") or exit("Isi ADMIN_PASSWORD di .env")
-BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 50))
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 100))
 BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
 RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 15))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
@@ -59,6 +59,7 @@ JOBS = ([("urlscan", q) for q in js.QUERIES] + [("bing", q) for q in js.BING_QUE
 
 
 waiters = set()  # satu Event per dashboard yang sedang terbuka
+inflight = {}  # domain -> waktu mulai dibuka, untuk ditampilkan di dashboard
 
 
 def changed():
@@ -186,7 +187,12 @@ def queue_size():
 # ---------- Checking ----------
 async def check_one(browser, domain, sem):
     url = db.execute("SELECT url FROM sites WHERE domain=?", (domain,)).fetchone()[0]
-    r = await js.check(browser, url, DATA / "screenshots", sem)
+    async with sem:  # semafor dipegang di sini agar tahu persis situs mana yang sedang dibuka
+        inflight[domain] = time.time(); changed()
+        try:
+            r = await js.check(browser, url, DATA / "screenshots", asyncio.Semaphore(1))
+        finally:
+            inflight.pop(domain, None)
     komdigi, manual = db.execute("SELECT komdigi, manual FROM sites WHERE domain=?", (domain,)).fetchone()
     status = "blocked" if komdigi or r["blocked"] else "online" if r["online"] else "offline"
     if manual and not komdigi:  # keputusan panitia menang atas cek otomatis, kecuali sudah resmi diblokir
@@ -295,7 +301,8 @@ def api_state():
     return {"counts": counts, "running": state["batch"], "batch_id": bid, "cells": cells, "batches": batches,
             "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
             "batch_size": BATCH_SIZE, "now": time.time(), "queue_max": QUEUE_MAX,
-            "discovery_paused": PAUSE_FLAG.exists()}
+            "discovery_paused": PAUSE_FLAG.exists(), "concurrency": CONCURRENCY,
+            "inflight": sorted(inflight.items(), key=lambda x: x[1])}
 
 
 @app.get("/api/stream")
@@ -308,7 +315,7 @@ async def api_stream():
                 try:
                     await asyncio.wait_for(ev.wait(), 15)
                 except asyncio.TimeoutError:
-                    yield ": ping\n\n"; continue  # jaga koneksi tetap hidup lewat proxy nginx
+                    pass  # tidak ada perubahan: tetap kirim data segar tiap 15 detik, sekaligus menjaga koneksi lewat nginx
                 await asyncio.sleep(0.4); ev.clear()  # gabungkan perubahan yang datang beruntun
                 yield f"data: {json.dumps(api_state())}\n\n"
         finally:
