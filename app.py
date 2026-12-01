@@ -125,7 +125,8 @@ def build_komdigi():
 
 def mark_komdigi(domains):
     hit = komdigi_listed(domains)
-    db.executemany("UPDATE sites SET komdigi=1, status='blocked' WHERE domain=?", [(d,) for d in hit])
+    db.executemany("UPDATE sites SET komdigi=1, status='blocked' WHERE domain=? AND manual IS NULL",  # tanda panitia menang
+                   [(d,) for d in hit])
     db.commit()
     return len(hit)
 
@@ -423,8 +424,9 @@ def api_confirm(domain: str, status: str = Form(...)):
         raise HTTPException(400, "Status harus online, blocked, offline, atau removed.")
     now = time.time()
     n = db.execute("""UPDATE sites SET status=?, manual=?, manual_at=?,
+                      komdigi=CASE WHEN ?='online' THEN 0 ELSE komdigi END,
                       last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
-                   (status, status, now, status, now, domain)).rowcount
+                   (status, status, now, status, status, now, domain)).rowcount
     db.commit()
     if not n:
         raise HTTPException(404, "Domain tidak ada di database.")

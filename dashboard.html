@@ -367,7 +367,7 @@ function rowHTML(r){
         <button data-kind="judi" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='judi'}">Ini situs judi</button>
         <button data-kind="artikel" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='artikel'}">Bukan situs judi</button>
       </div>` : ""}
-      ${(r.status === "offline" || (r.manual && !removed)) && !r.komdigi ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
+      ${(r.status === "offline" || r.status === "blocked" || (r.manual && !removed)) ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
         <span>Sudah cek sendiri? Tandai:</span>
         ${[["online","Masih online"],["blocked","Sudah diblokir"],["offline","Offline"]].map(([v,l]) =>
           `<button data-confirm="${v}" data-d="${esc(r.domain)}" aria-pressed="${r.manual===v}">${l}</button>`).join("")}
