@@ -214,13 +214,20 @@ async def check_one(browser, domain, sem):
 
 
 async def _check_one(browser, domain, sem):
-    url = db.execute("SELECT url FROM sites WHERE domain=?", (domain,)).fetchone()[0]
-    async with sem:  # semafor dipegang di sini agar tahu persis situs mana yang sedang dibuka
-        inflight[domain] = time.time(); changed()
-        try:
-            r = await js.check(browser, url, DATA / "screenshots", asyncio.Semaphore(1))
-        finally:
-            inflight.pop(domain, None)
+    url, prev = db.execute("SELECT url, status FROM sites WHERE domain=?", (domain,)).fetchone()
+
+    async def open_site():
+        async with sem:  # semafor dipegang di sini agar tahu persis situs mana yang sedang dibuka
+            inflight[domain] = time.time(); changed()
+            try:
+                return await js.check(browser, url, DATA / "screenshots", asyncio.Semaphore(1))
+            finally:
+                inflight.pop(domain, None)
+
+    r = await open_site()
+    if prev == "online" and r["error"]:  # timeout/jaringan sesaat (mis. server sibuk) jangan langsung buang situs valid
+        await asyncio.sleep(10)
+        r = await open_site()
     komdigi, manual = db.execute("SELECT komdigi, manual FROM sites WHERE domain=?", (domain,)).fetchone()
     status = "blocked" if komdigi or r["blocked"] else "online" if r["online"] else "offline"
     if manual and not komdigi:  # keputusan panitia menang atas cek otomatis, kecuali sudah resmi diblokir
