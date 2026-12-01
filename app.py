@@ -53,6 +53,9 @@ if "kind" not in cols:
     db.executescript("ALTER TABLE sites ADD COLUMN kind TEXT; ALTER TABLE sites ADD COLUMN signals TEXT;"
                      "ALTER TABLE sites ADD COLUMN kind_manual TEXT;"
                      "UPDATE sites SET last_checked=0 WHERE status='online';")  # klasifikasi ulang secepatnya
+# situs yang sama tercatat dua kali (www.x.com dan x.com): versi www dipindah ke "Dihapus", bisa dikembalikan
+db.execute("""UPDATE sites SET status='removed', manual='removed' WHERE domain LIKE 'www.%' AND status!='removed'
+              AND substr(domain, 5) IN (SELECT domain FROM sites)""")
 db.commit()
 KIND = "COALESCE(kind_manual, kind)"  # penilaian panitia menang atas klasifikasi otomatis
 # link valid = situs judi (bukan artikel/blog) yang masih online, belum di trustpositif, atau dikonfirmasi manual
@@ -66,6 +69,7 @@ JOBS = ([("urlscan", q) for q in js.QUERIES] + [("bing", q) for q in js.BING_QUE
 
 waiters = set()  # satu Event per dashboard yang sedang terbuka
 inflight = {}  # domain -> waktu mulai dibuka, untuk ditampilkan di dashboard
+busy = set()  # domain yang sedang menunggu/dicek, agar satu situs tidak pernah dicek dua kali bersamaan
 
 
 def changed():
@@ -145,8 +149,8 @@ def add_urls(urls, source):
     for u in urls:
         u = u.strip()
         u = u if u.startswith("http") else "http://" + u
-        d = (urlparse(u).hostname or "").lower()
-        if "." in d:
+        d = (urlparse(u).hostname or "").lower().removeprefix("www.")  # www.x.com dan x.com = situs yang sama
+        if "." in d and not db.execute("SELECT 1 FROM sites WHERE domain IN (?,?)", (d, "www." + d)).fetchone():
             found.setdefault(d, u)
     listed = komdigi_listed(found)  # yang sudah diblokir resmi langsung dicatat, tidak masuk antrean
     room = float("inf") if source == "manual" else QUEUE_MAX - queue_size()  # link manual selalu diterima
@@ -192,6 +196,16 @@ def queue_size():
 
 # ---------- Checking ----------
 async def check_one(browser, domain, sem):
+    if domain in busy:
+        return
+    busy.add(domain)
+    try:
+        await _check_one(browser, domain, sem)
+    finally:
+        busy.discard(domain)
+
+
+async def _check_one(browser, domain, sem):
     url = db.execute("SELECT url FROM sites WHERE domain=?", (domain,)).fetchone()[0]
     async with sem:  # semafor dipegang di sini agar tahu persis situs mana yang sedang dibuka
         inflight[domain] = time.time(); changed()
@@ -405,8 +419,13 @@ def links_page():
 
 @app.get("/links.txt")
 def links_txt():
-    rows = db.execute(f"SELECT COALESCE(NULLIF(final_url,''), url) FROM sites WHERE {VALID} ORDER BY score DESC")
-    return Response("\n".join(r[0] for r in rows) + "\n", media_type="text/plain; charset=utf-8")
+    out = {}  # dict menjaga urutan sekaligus membuang baris kembar
+    for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY score DESC"):
+        out.setdefault(url, None)
+        f = urlparse(final or "")
+        if f.hostname and f.hostname.removeprefix("www.") != (urlparse(url).hostname or "").removeprefix("www."):
+            out.setdefault(f"{f.scheme}://{f.hostname}/", None)  # domain tujuan pengalihan juga perlu diblokir
+    return Response("\n".join(out) + "\n", media_type="text/plain; charset=utf-8")
 
 
 @app.post("/api/add")
