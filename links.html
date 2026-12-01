@@ -12,55 +12,91 @@
 html{font-family:"Public Sans",system-ui,sans-serif;font-size:15px;line-height:1.5;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums}
 body{margin:0}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-.wrap{max-width:960px;margin:0 auto;padding:28px 28px 48px}
+.wrap{max-width:960px;margin:0 auto;padding:28px 28px 64px}
 a{color:inherit}
 .back{color:var(--muted);text-decoration:none;font-size:.9rem}
 .back:hover{text-decoration:underline}
 h1{font-size:2rem;line-height:1.1;font-weight:800;letter-spacing:-.02em;margin:10px 0 6px}
-p{margin:0;color:var(--muted);max-width:64ch}
-.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:24px 0 12px}
-.copy{padding:11px 20px;border:0;border-radius:3px;background:var(--online);color:#fff;font:inherit;font-weight:700;cursor:pointer}
+h2{font-size:1.1rem;margin:36px 0 10px}
+p{margin:0;color:var(--muted);max-width:68ch}
+.summary{display:flex;gap:28px;flex-wrap:wrap;align-items:baseline;margin:22px 0 6px}
+.summary b{font-size:1.6rem;color:var(--ink)}
+.summary a{margin-left:auto;padding:8px 14px;border:1px solid var(--ink);border-radius:3px;text-decoration:none;font-weight:600}
+.group{background:var(--sheet);border-radius:8px;padding:14px 16px;margin-top:12px;display:grid;grid-template-columns:1fr auto;gap:10px 16px;align-items:start}
+.group h3{margin:0;font-size:.95rem}
+.group ol{grid-column:1/-1;margin:0;padding-left:2.4em;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);
+  max-height:170px;overflow:auto;word-break:break-all}
+.copy{padding:9px 16px;border:0;border-radius:3px;background:var(--online);color:#fff;font:inherit;font-weight:700;cursor:pointer;white-space:nowrap}
 .copy:hover{background:#A51628}
-.copy.done{background:var(--blocked)}
-.dl{padding:10px 16px;border:1px solid var(--ink);border-radius:3px;text-decoration:none;font-weight:600}
-.count{margin-left:auto;color:var(--muted)}
-.count b{color:var(--ink);font-size:1.3rem}
-textarea{width:100%;height:calc(100vh - 290px);min-height:320px;padding:14px 16px;border:0;border-radius:8px;background:var(--sheet);
-  font:13.5px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);resize:vertical;white-space:pre;overflow:auto}
-@media (max-width:620px){.wrap{padding:18px 14px 40px}.count{margin-left:0;width:100%}}
+.group.sent{background:transparent;border:1px solid var(--line)}
+.group.sent ol{color:var(--muted)}
+.undo{padding:6px 12px;border:1px solid var(--line);border-radius:3px;background:none;font:inherit;cursor:pointer}
+.undo:hover{border-color:var(--ink)}
+.empty{padding:28px;text-align:center;color:var(--muted);background:var(--sheet);border-radius:8px;margin-top:12px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:#fff;padding:10px 18px;border-radius:3px;opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.show{opacity:1}
+@media (max-width:620px){.wrap{padding:18px 14px 40px}.summary a{margin-left:0}}
 </style>
 </head>
 <body>
 <div class="wrap">
   <a class="back" href="/">Kembali ke dashboard</a>
-  <h1>Link valid yang masih online</h1>
-  <p>Situs judi yang masih bisa dibuka dan belum ada di daftar blokir Komdigi. Artikel dan blog yang sekadar membahas judi tidak ikut, begitu juga situs yang sudah dihapus panitia. Satu link per baris.</p>
-  <div class="bar">
-    <button class="copy" id="copy">Salin semua link</button>
-    <a class="dl" href="/links.txt" download="link_judol.txt">Unduh .txt</a>
-    <span class="count" id="count">Memuat…</span>
+  <h1>Link siap submit</h1>
+  <p>Situs judi yang masih online dan belum ada di daftar blokir Komdigi, satu domain per baris, temuan terbaru di atas.
+     Dipecah per 20 link sesuai batas mode banyak sekaligus. Tekan <b>Salin</b>, tempel di form submit, lalu tunggu 3 detik sebelum kelompok berikutnya.
+     Kelompok yang sudah disalin pindah ke bawah agar tidak terkirim dua kali.</p>
+  <div class="summary">
+    <span><b id="n-unsent">…</b> belum dikirim</span>
+    <span><b id="n-sent">…</b> sudah disalin</span>
+    <a href="/links.txt" download="link_judol.txt">Unduh semua (.txt)</a>
   </div>
-  <textarea id="txt" readonly aria-label="Daftar link valid" spellcheck="false"></textarea>
+
+  <div id="unsent"></div>
+  <h2>Sudah disalin</h2>
+  <p>Kalau ternyata belum jadi dikirim, tekan Batalkan agar kelompoknya kembali ke atas.</p>
+  <div id="sent"></div>
 </div>
+<div class="toast" id="toast" role="status"></div>
 <script>
-const txt = document.getElementById("txt"), btn = document.getElementById("copy");
-async function load(){
-  const r = await fetch("/links.txt", {cache:"no-store"});
-  if (!r.ok) { document.getElementById("count").textContent = `Gagal memuat daftar (server menjawab ${r.status}).`; return; }
-  const body = (await r.text()).trim();
-  txt.value = body;
-  const n = body ? body.split("\n").length : 0;
-  document.getElementById("count").innerHTML = `<b>${n.toLocaleString("id-ID")}</b> link`;
-  btn.disabled = !n;
-  if (!n) txt.placeholder = "Belum ada link valid. Jalankan batch dari dashboard dulu.";
+const SIZE = 20, $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const chunks = (a, n) => Array.from({length: Math.ceil(a.length / n)}, (_, i) => a.slice(i * n, i * n + n));
+const clock = t => new Date(t * 1000).toLocaleString("id-ID", {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+function toast(m){ const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3000); }
+
+async function copyText(text){
+  try { await navigator.clipboard.writeText(text); }
+  catch { const ta = document.createElement("textarea"); ta.value = text; document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
 }
-btn.onclick = async () => {
-  try { await navigator.clipboard.writeText(txt.value); }
-  catch { txt.select(); document.execCommand("copy"); }  // cadangan untuk koneksi non-HTTPS
-  btn.textContent = "Tersalin"; btn.classList.add("done");
-  setTimeout(() => { btn.textContent = "Salin semua link"; btn.classList.remove("done"); }, 2000);
-};
+const list = urls => `<ol>${urls.map(u => `<li>${esc(u)}</li>`).join("")}</ol>`;
+
+async function load(){
+  const r = await fetch("/api/entries", {cache: "no-store"});
+  if (!r.ok) { $("unsent").innerHTML = `<div class="empty">Gagal memuat (server menjawab ${r.status}).</div>`; return; }
+  const d = await r.json();
+  $("n-unsent").textContent = d.unsent.length.toLocaleString("id-ID");
+  $("n-sent").textContent = d.sent.length.toLocaleString("id-ID");
+  $("unsent").innerHTML = chunks(d.unsent, SIZE).map((g, i) => `<section class="group" data-urls="${esc(g.join("\n"))}">
+      <h3>Kelompok ${i + 1}, ${g.length} link</h3><button class="copy">Salin ${g.length} link</button>${list(g)}</section>`).join("")
+    || `<div class="empty">Semua link valid sudah disalin. Link baru muncul di sini otomatis setelah batch berikutnya.</div>`;
+  const byTime = Object.values(d.sent.reduce((m, x) => ((m[x.at] ||= []).push(x.url), m), {}));  // satu salinan = satu kelompok
+  $("sent").innerHTML = byTime.map(g => `<section class="group sent" data-urls="${esc(g.join("\n"))}">
+      <h3>Disalin ${clock(d.sent.find(x => x.url === g[0]).at)}, ${g.length} link</h3><button class="undo">Batalkan</button>${list(g)}</section>`).join("")
+    || `<div class="empty">Belum ada.</div>`;
+}
+
+document.addEventListener("click", async e => {
+  const b = e.target.closest(".copy, .undo"); if (!b) return;
+  const urls = b.closest(".group").dataset.urls, undo = b.classList.contains("undo");
+  b.disabled = true;
+  if (!undo) await copyText(urls);
+  const r = await fetch("/api/sent", {method: "POST", body: new URLSearchParams({urls, undo})});
+  toast(!r.ok ? "Gagal menyimpan tanda. Coba lagi." : undo ? "Kelompok dikembalikan ke daftar belum dikirim."
+                : `${urls.split("\n").length} link tersalin. Tempel di form submit.`);
+  load();
+});
 load();
+setInterval(() => { if (!document.hidden) load(); }, 30000);  // link baru dari batch berikutnya ikut muncul
 </script>
 </body>
 </html>

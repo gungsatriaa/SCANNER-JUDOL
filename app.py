@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS sites (domain TEXT PRIMARY KEY, url TEXT, source TEXT
   screenshot TEXT, error TEXT, first_seen REAL, last_checked REAL, last_online REAL, batch_id INTEGER);
 CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, trigger TEXT, started REAL, finished REAL, total INTEGER);
 CREATE INDEX IF NOT EXISTS sites_status ON sites(status, komdigi);
-CREATE INDEX IF NOT EXISTS sites_batch ON sites(batch_id);""")
+CREATE INDEX IF NOT EXISTS sites_batch ON sites(batch_id);
+CREATE TABLE IF NOT EXISTS sent (host TEXT PRIMARY KEY, url TEXT, at REAL);""")
 cols = [r[1] for r in db.execute("PRAGMA table_info(sites)")]  # migrasi DB yang sudah ada
 if "manual" not in cols:
     db.executescript("ALTER TABLE sites ADD COLUMN manual TEXT; ALTER TABLE sites ADD COLUMN manual_at REAL;")
@@ -436,16 +437,40 @@ assert not any(map(entry_ok, ["https://1.2.3.4/", "https://x.com:8080/", "https:
                               "ftp://x.com/", "https://x.com/" + "a" * 300, "https://[::1]/"]))
 
 
-@app.get("/links.txt")
-def links_txt():
-    out = {}  # satu entri per domain (www.x.com = x.com), agar tidak dihitung duplikat
-    for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY score DESC"):
+def valid_entries():
+    out = {}  # domain -> link; satu entri per domain (www.x.com = x.com), agar tidak dihitung duplikat
+    # terbaru dulu: duplikat dimenangkan yang lebih dulu submit, jadi temuan segar paling berharga
+    for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY first_seen DESC"):
         f = urlparse(final or "")
         # link temuan apa adanya (isi judi bisa di path tertentu), lalu domain tujuan pengalihan yang juga perlu diblokir
         for u in (url, f"{f.scheme}://{f.hostname}/" if f.hostname else ""):
             if u and entry_ok(u):
                 out.setdefault(urlparse(u).hostname.removeprefix("www."), u)
-    return Response("\n".join(out.values()) + "\n", media_type="text/plain; charset=utf-8")
+    return out
+
+
+@app.get("/links.txt")
+def links_txt():
+    return Response("\n".join(valid_entries().values()) + "\n", media_type="text/plain; charset=utf-8")
+
+
+@app.get("/api/entries")
+def api_entries():
+    sent = dict(db.execute("SELECT host, at FROM sent").fetchall())
+    return {"unsent": [u for h, u in valid_entries().items() if h not in sent],
+            "sent": [dict(r) for r in db.execute("SELECT url, at FROM sent ORDER BY at DESC, url")]}
+
+
+@app.post("/api/sent")
+def api_sent(urls: str = Form(...), undo: bool = Form(False)):
+    hosts = [(urlparse(u).hostname or "").removeprefix("www.") for u in urls.split()]
+    if undo:
+        db.executemany("DELETE FROM sent WHERE host=?", [(h,) for h in hosts])
+    else:
+        now = time.time()
+        db.executemany("INSERT OR IGNORE INTO sent VALUES (?,?,?)", [(h, u, now) for h, u in zip(hosts, urls.split()) if h])
+    db.commit()
+    return {"ok": True}
 
 
 @app.post("/api/add")
