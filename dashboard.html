@@ -356,7 +356,7 @@ function rowHTML(r){
       ${kind ? `<div class="kind kind-${kind}"><b>${KIND[kind]}</b>${r.kind_manual ? " (ditandai panitia)" : ""}${r.signals ? `: ${esc(r.signals)}` : ""}</div>` : ""}
       <div class="kw">${r.keywords ? `Kata kunci: ${esc(r.keywords)}` : ""}</div>
       ${r.status === "online" && !removed ? `<div class="confirm" role="group" aria-label="Jenis situs ${esc(r.domain)}">
-        <span>Penilaian panitia:</span>
+        <span>Label otomatis salah? Ubah ke:</span>
         <button data-kind="judi" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='judi'}">Ini situs judi</button>
         <button data-kind="artikel" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='artikel'}">Bukan situs judi</button>
       </div>` : ""}
