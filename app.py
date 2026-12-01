@@ -1,0 +1,307 @@
+"""Judol Monitor: dashboard + worker.
+
+- Batch      : tiap BATCH_MIN menit (atau tombol "Ambil 50 link") ambil BATCH_SIZE link baru, cek status + screenshot
+- Discovery  : sumber dirotasi (urlscan, Bing, crt.sh) agar tidak kena rate limit; HaGeZi tiap hari
+- Komdigi    : daftar trustpositif diunduh tiap hari ke komdigi.db, domain baru langsung dicocokkan
+- Recheck    : situs yang masih online dicek ulang tiap RECHECK_MIN menit saat tidak ada batch berjalan
+Jalankan (1 worker saja, karena worker latar ada di dalam proses): uvicorn app:app --host 127.0.0.1 --port 8000
+"""
+import asyncio, csv, io, os, secrets, sqlite3, time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlparse
+
+for line in Path(__file__).with_name(".env").read_text().splitlines() if Path(__file__).with_name(".env").exists() else []:
+    if "=" in line and not line.lstrip().startswith("#"):
+        k, v = line.split("=", 1); os.environ.setdefault(k.strip(), v.strip())
+
+import requests
+from fastapi import Depends, FastAPI, Form, HTTPException
+from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from playwright.async_api import async_playwright
+
+import judol_scanner as js
+
+DATA = Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))); (DATA / "screenshots").mkdir(parents=True, exist_ok=True)
+PASSWORD = os.environ.get("ADMIN_PASSWORD") or exit("Isi ADMIN_PASSWORD di .env")
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 50))
+BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
+RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 60))
+CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
+KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
+KOMDIGI_DB = DATA / "komdigi.db"
+PRIORITY = "CASE source WHEN 'manual' THEN 0 WHEN 'bing' THEN 1 WHEN 'urlscan' THEN 2 WHEN 'crtsh' THEN 3 ELSE 4 END"
+
+db = sqlite3.connect(DATA / "judol.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS sites (domain TEXT PRIMARY KEY, url TEXT, source TEXT, status TEXT DEFAULT 'pending',
+  komdigi INTEGER DEFAULT 0, http_status TEXT, final_url TEXT, title TEXT, score INTEGER DEFAULT 0, keywords TEXT,
+  screenshot TEXT, error TEXT, first_seen REAL, last_checked REAL, last_online REAL, batch_id INTEGER);
+CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, trigger TEXT, started REAL, finished REAL, total INTEGER);
+CREATE INDEX IF NOT EXISTS sites_status ON sites(status, komdigi);
+CREATE INDEX IF NOT EXISTS sites_batch ON sites(batch_id);""")
+db.commit()
+
+log, state = [], {"next_auto": 0, "batch": None, "komdigi_updated": None, "cursor": 0}
+batch_lock = asyncio.Lock()
+JOBS = ([("urlscan", q) for q in js.QUERIES] + [("bing", q) for q in js.BING_QUERIES]
+        + [("crtsh", w) for w in js.CRTSH_WORDS])
+
+
+def note(msg):
+    print(msg, flush=True); log.insert(0, [time.time(), msg]); del log[40:]
+
+
+# ---------- Komdigi ----------
+def komdigi_listed(domains):
+    if not KOMDIGI_DB.exists():
+        return set()
+    con, hit, ds = sqlite3.connect(KOMDIGI_DB), set(), list(domains)
+    for i in range(0, len(ds), 400):
+        chunk = ds[i:i + 400]
+        keys = {d: d for d in chunk} | {d.removeprefix("www."): d for d in chunk}
+        q = f"SELECT domain FROM blocked WHERE domain IN ({','.join('?' * len(keys))})"
+        hit |= {keys[r[0]] for r in con.execute(q, list(keys))}
+    con.close()
+    return hit
+
+
+def build_komdigi():
+    tmp = KOMDIGI_DB.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    con = sqlite3.connect(tmp)
+    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
+                      "CREATE TABLE blocked (domain TEXT PRIMARY KEY) WITHOUT ROWID;")
+    with requests.get(KOMDIGI_URL, stream=True, timeout=600) as r:  # ~230MB, di-stream agar hemat RAM
+        r.raise_for_status()
+        buf = []
+        for line in r.iter_lines():
+            buf.append((line.decode(errors="ignore").strip().lower(),))
+            if len(buf) >= 100_000:
+                con.executemany("INSERT OR IGNORE INTO blocked VALUES (?)", buf); buf.clear()
+        con.executemany("INSERT OR IGNORE INTO blocked VALUES (?)", buf)
+    n = con.execute("SELECT COUNT(*) FROM blocked").fetchone()[0]
+    con.commit(); con.close()
+    os.replace(tmp, KOMDIGI_DB)  # ganti atomik, pembaca lama tidak terganggu
+    return n
+
+
+def mark_komdigi(domains):
+    hit = komdigi_listed(domains)
+    db.executemany("UPDATE sites SET komdigi=1, status='blocked' WHERE domain=?", [(d,) for d in hit])
+    db.commit()
+    return len(hit)
+
+
+async def daily_loop():
+    while True:
+        for attempt in range(3):
+            try:  # server Komdigi kadang memutus unduhan di tengah jalan
+                n = await asyncio.to_thread(build_komdigi)
+                state["komdigi_updated"] = time.time()
+                all_d = [r[0] for r in db.execute("SELECT domain FROM sites WHERE komdigi=0")]
+                note(f"Daftar Komdigi diperbarui: {n:,} domain. {mark_komdigi(all_d)} situs kita ternyata sudah diblokir.")
+                break
+            except Exception as e:
+                note(f"Gagal mengunduh daftar Komdigi (percobaan {attempt + 1} dari 3): {e}")
+                await asyncio.sleep(60)
+        try:
+            note(f"HaGeZi: {add_urls(await asyncio.to_thread(js.from_hagezi), 'hagezi')} domain baru")
+        except Exception as e:
+            note(f"HaGeZi gagal: {e}")
+        await asyncio.sleep(24 * 3600)
+
+
+# ---------- Discovery ----------
+def add_urls(urls, source):
+    new = []
+    for u in urls:
+        u = u.strip()
+        u = u if u.startswith("http") else "http://" + u
+        d = (urlparse(u).hostname or "").lower()
+        if "." in d and db.execute("INSERT OR IGNORE INTO sites(domain,url,source,first_seen) VALUES(?,?,?,?)",
+                                   (d, u, source, time.time())).rowcount:
+            new.append(d)
+    db.commit()
+    mark_komdigi(new)  # yang sudah diblokir resmi tidak perlu masuk antrean
+    return len(new)
+
+
+async def discover_step():
+    src, arg = JOBS[state["cursor"] % len(JOBS)]
+    state["cursor"] += 1
+    fn = {"urlscan": lambda: js.from_urlscan(arg, 100), "bing": lambda: js.from_bing(arg),
+          "crtsh": lambda: js.from_crtsh(arg)}[src]
+    try:
+        note(f"{src} “{arg}”: {add_urls(await asyncio.to_thread(fn), src)} link baru")
+    except Exception as e:
+        note(f"{src} “{arg}” gagal: {str(e)[:120]}")
+
+
+def queue_size():
+    return db.execute("SELECT COUNT(*) FROM sites WHERE status='pending' AND komdigi=0").fetchone()[0]
+
+
+# ---------- Checking ----------
+async def check_one(browser, domain, sem):
+    url = db.execute("SELECT url FROM sites WHERE domain=?", (domain,)).fetchone()[0]
+    r = await js.check(browser, url, DATA / "screenshots", sem)
+    komdigi = db.execute("SELECT komdigi FROM sites WHERE domain=?", (domain,)).fetchone()[0]
+    status = "blocked" if komdigi or r["blocked"] else "online" if r["online"] else "offline"
+    now = time.time()
+    db.execute("""UPDATE sites SET status=?, http_status=?, final_url=?, title=?, score=?, keywords=?, error=?,
+                  screenshot=COALESCE(NULLIF(?,''), screenshot), last_checked=?,
+                  last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
+               (status, str(r["status"]), r["final_url"], r["title"], r["judi_score"], r["keywords"], r["error"],
+                r["screenshot"], now, status, now, domain))
+    db.commit()
+
+
+async def run_batch(trigger):
+    async with batch_lock:
+        for _ in range(len(JOBS)):  # isi antrean sampai cukup, maksimal satu putaran sumber
+            if queue_size() >= BATCH_SIZE:
+                break
+            await discover_step()
+        if trigger == "auto":
+            await discover_step()  # tetap ambil link segar tiap putaran otomatis
+        domains = [r[0] for r in db.execute(
+            f"SELECT domain FROM sites WHERE status='pending' AND komdigi=0 ORDER BY {PRIORITY}, first_seen DESC LIMIT ?",
+            (BATCH_SIZE,))]
+        if not domains:
+            note("Antrean kosong, tidak ada link baru untuk dicek."); return
+        bid = db.execute("INSERT INTO batches(trigger, started, total) VALUES(?,?,?)",
+                         (trigger, time.time(), len(domains))).lastrowid
+        db.executemany("UPDATE sites SET batch_id=?, status='checking' WHERE domain=?", [(bid, d) for d in domains])
+        db.commit()
+        state["batch"] = bid
+        note(f"Batch #{bid} dimulai ({'otomatis' if trigger == 'auto' else 'diminta manual'}): {len(domains)} link")
+        sem = asyncio.Semaphore(CONCURRENCY)
+        res = await asyncio.gather(*(check_one(app.state.browser, d, sem) for d in domains), return_exceptions=True)
+        for d, e in zip(domains, res):
+            if isinstance(e, Exception):
+                db.execute("UPDATE sites SET status='offline', error=?, last_checked=? WHERE domain=?",
+                           (str(e)[:200], time.time(), d))
+        db.execute("UPDATE batches SET finished=? WHERE id=?", (time.time(), bid)); db.commit()
+        state["batch"] = None
+        online = db.execute("SELECT COUNT(*) FROM sites WHERE batch_id=? AND status='online'", (bid,)).fetchone()[0]
+        note(f"Batch #{bid} selesai: {online} dari {len(domains)} masih online")
+
+
+async def auto_loop():
+    while True:
+        state["next_auto"] = time.time() + BATCH_MIN * 60
+        if not batch_lock.locked():
+            try:
+                await run_batch("auto")
+            except Exception as e:
+                note(f"Batch otomatis gagal: {e}")
+        await asyncio.sleep(max(5, state["next_auto"] - time.time()))
+
+
+async def recheck_loop():
+    sem = asyncio.Semaphore(CONCURRENCY)
+    while True:
+        await asyncio.sleep(60)
+        if batch_lock.locked():
+            continue
+        due = [r[0] for r in db.execute("SELECT domain FROM sites WHERE status='online' AND last_checked < ? "
+                                        "ORDER BY last_checked LIMIT ?", (time.time() - RECHECK_MIN * 60, CONCURRENCY))]
+        await asyncio.gather(*(check_one(app.state.browser, d, sem) for d in due), return_exceptions=True)
+
+
+@asynccontextmanager
+async def lifespan(_):
+    db.execute("UPDATE sites SET status='pending' WHERE status='checking'"); db.commit()  # batch terputus saat restart
+    if KOMDIGI_DB.exists():
+        state["komdigi_updated"] = KOMDIGI_DB.stat().st_mtime
+    async with async_playwright() as p:
+        app.state.browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
+        tasks = [asyncio.create_task(f) for f in (auto_loop(), recheck_loop(), daily_loop())]
+        yield
+        for t in tasks:
+            t.cancel()
+
+
+def auth(c: HTTPBasicCredentials = Depends(HTTPBasic())):
+    if not secrets.compare_digest(c.password.encode(), PASSWORD.encode()):
+        raise HTTPException(401, headers={"WWW-Authenticate": "Basic"})
+
+
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
+COLS = "domain,url,source,status,komdigi,final_url,title,score,keywords,screenshot,error,first_seen,last_checked,batch_id"
+
+
+@app.get("/")
+def index():
+    return FileResponse(Path(__file__).with_name("dashboard.html"))
+
+
+@app.get("/api/state")
+def api_state():
+    counts = dict(db.execute("SELECT status, COUNT(*) FROM sites GROUP BY status").fetchall())
+    counts["pending"] = queue_size()
+    bid = state["batch"] or (db.execute("SELECT MAX(id) FROM batches").fetchone()[0])
+    cells = [dict(r) for r in db.execute("SELECT domain, status FROM sites WHERE batch_id=? ORDER BY domain", (bid,))] if bid else []
+    batches = [dict(r) | {"online": db.execute("SELECT COUNT(*) FROM sites WHERE batch_id=? AND status='online'",
+                                               (r["id"],)).fetchone()[0]}
+               for r in db.execute("SELECT * FROM batches ORDER BY id DESC LIMIT 8")]
+    return {"counts": counts, "running": state["batch"], "batch_id": bid, "cells": cells, "batches": batches,
+            "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
+            "batch_size": BATCH_SIZE, "now": time.time()}
+
+
+@app.get("/api/sites")
+def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1):
+    where, args = ["score >= ?", "domain LIKE ?"], [min_score, f"%{q}%"]
+    if status != "all":
+        where.append("status = ?"); args.append(status)
+    if batch:
+        where.append("batch_id = ?"); args.append(batch)
+    w = " AND ".join(where)
+    total = db.execute(f"SELECT COUNT(*) FROM sites WHERE {w}", args).fetchone()[0]
+    rows = db.execute(f"SELECT {COLS} FROM sites WHERE {w} ORDER BY score DESC, last_checked DESC LIMIT 60 OFFSET ?",
+                      args + [(page - 1) * 60]).fetchall()
+    return {"total": total, "rows": [dict(r) for r in rows]}
+
+
+@app.post("/api/request")
+async def api_request():
+    if batch_lock.locked():
+        raise HTTPException(409, "Batch lain masih berjalan. Tunggu sampai selesai.")
+    asyncio.create_task(run_batch("manual"))
+    await asyncio.sleep(0.1)
+    return {"ok": True}
+
+
+@app.post("/api/check/{domain}")
+async def api_check(domain: str):
+    if not db.execute("SELECT 1 FROM sites WHERE domain=?", (domain,)).fetchone():
+        raise HTTPException(404, "Domain tidak ada di database.")
+    await check_one(app.state.browser, domain, asyncio.Semaphore(1))
+    return dict(db.execute(f"SELECT {COLS} FROM sites WHERE domain=?", (domain,)).fetchone())
+
+
+@app.post("/api/add")
+def api_add(urls: str = Form(...)):
+    return {"added": add_urls(urls.splitlines(), "manual")}
+
+
+@app.get("/screenshots/{name}")  # lewat route agar ikut dilindungi password
+def shot(name: str):
+    f = DATA / "screenshots" / Path(name).name
+    return FileResponse(f) if f.is_file() else Response(status_code=404)
+
+
+@app.get("/export.csv")
+def export():
+    f = io.StringIO(); w = csv.writer(f)
+    w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber"])
+    for r in db.execute("SELECT * FROM sites WHERE status='online' AND komdigi=0 AND score>=? ORDER BY score DESC",
+                        (js.MIN_SCORE,)):
+        w.writerow([r["domain"], r["final_url"] or r["url"], r["title"], r["keywords"], r["score"], r["screenshot"],
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_online"])), r["source"]])
+    return Response(f.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=judol_{time.strftime('%Y%m%d_%H%M')}.csv"})

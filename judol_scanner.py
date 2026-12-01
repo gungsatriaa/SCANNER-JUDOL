@@ -1,0 +1,205 @@
+"""Judol scanner: cari URL situs judi online dari urlscan.io, cek masih online, capture screenshot, beri skor keyword.
+
+Pakai:
+  python judol_scanner.py                                  # semua QUERIES + crt.sh, 500 per query
+  python judol_scanner.py -q 'page.title:"slot gacor"' -n 2000
+  python judol_scanner.py -f urls.txt                      # sumber lain: file berisi 1 URL per baris
+  python judol_scanner.py --recheck                        # cek ulang domain yang sudah pernah dicek
+Opsional: export URLSCAN_API_KEY=... (akun gratis, limit lebih besar & history > 30 hari)
+Output: output/<timestamp>/results.csv, report.html, screenshots/*.png, untuk_komdigi.csv
+"""
+import argparse, asyncio, csv, html, os, re, time
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from playwright.async_api import async_playwright
+
+KEYWORDS = ["judi", "slot", "gacor", "togel", "maxwin", "rtp", "deposit", "withdraw", "casino", "kasino",
+            "sbobet", "poker", "taruhan", "bandar", "jackpot", "scatter", "pragmatic", "pg soft", "toto",
+            "daftar", "link alternatif", "bonus new member", "parlay", "sportsbook", "live casino", "zeus"]
+
+
+QUERIES = ['page.title:"judi online"', 'page.title:"slot gacor"', 'page.title:"slot online"', 'page.title:togel',
+           'page.title:maxwin', 'page.title:"situs slot"', 'page.title:"link alternatif"', 'page.title:"bandar togel"',
+           'page.title:"slot88"', 'page.title:"rtp slot"', 'page.title:"bonus new member"', 'page.title:sbobet',
+           'page.title:"agen slot"', 'page.title:"slot deposit"', 'page.title:"toto macau"', 'page.title:"live casino"',
+           # situs pemerintah/kampus/sekolah yang diretas & disisipi judol
+           *[f'page.domain:{t} AND page.title:(slot OR gacor OR togel OR maxwin OR toto)'
+             for t in ("go.id", "ac.id", "sch.id", "desa.id", "or.id")]]
+BING_QUERIES = ["situs slot gacor", "slot gacor maxwin hari ini", "link alternatif slot88", "bandar togel online terpercaya",
+                "situs toto 4d", "slot deposit dana 5000", "rtp slot live hari ini", "situs judi bola parlay",
+                "bonus new member 100 slot", "slot thailand gacor", "mahjong ways 2 gacor", "situs slot qris",
+                "slot pragmatic play gacor", "situs slot resmi terpercaya", "agen judi online", "togel macau hari ini", "link daftar sbobet"]
+BING_SKIP = re.compile(r"(google|apkpure|youtube|facebook|instagram|tiktok|wikipedia|twitter|x\.com|reddit|linkedin|"
+                       r"detik|kompas|tribunnews|liputan6|cnnindonesia|bing|microsoft|komdigi|kominfo)\.", re.I)
+JUDOL_RE = re.compile(r"gacor|slot|togel|maxwin|judi|toto|sbobet|zeus|olympus|mahjong|scatter|bandar|taruhan|parlay|"
+                      r"hoki|cuan|jitu|qq|pulsa|dana|ovo|gopay|rtp|4d", re.I)  # pola khas judol Indonesia
+HAGEZI_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt"
+CRTSH_WORDS = ["gacor", "maxwin", "togel", "slot88", "slotgacor", "judionline", "toto4d", "sbobet"]
+MIN_SCORE = 15  # ambang skor untuk masuk daftar pengajuan Komdigi
+
+BLOCK_MARKERS = ["trustpositif", "internetpositif", "konten terlarang", "internet positif", "aduankonten"]
+
+
+def score(text):
+    t = text.lower()
+    hits = [k for k in KEYWORDS if k in t]
+    return hits, round(len(hits) / len(KEYWORDS) * 100)
+
+
+def from_urlscan(query, n):
+    headers = {"API-Key": os.environ["URLSCAN_API_KEY"]} if os.environ.get("URLSCAN_API_KEY") else {}
+    urls, search_after = {}, None
+    while len(urls) < n:
+        params = {"q": query, "size": min(100, n - len(urls))}
+        if search_after:
+            params["search_after"] = search_after
+        r = requests.get("https://urlscan.io/api/v1/search/", params=params, headers=headers, timeout=30)
+        if r.status_code == 429:
+            print("rate limit urlscan, berhenti dulu"); break
+        r.raise_for_status()
+        res = r.json().get("results", [])
+        if not res:
+            break
+        for x in res:
+            dom = x["page"].get("domain") or urlparse(x["page"]["url"]).hostname
+            urls.setdefault(dom, x["page"]["url"])  # dedupe per domain
+        search_after = ",".join(map(str, res[-1]["sort"]))
+    return list(urls.values())[:n]
+
+
+def from_crtsh(word):
+    # Certificate Transparency: semua domain yang pernah dapat sertifikat SSL dengan kata ini
+    try:
+        r = requests.get("https://crt.sh/", params={"q": f"%{word}%", "output": "json"}, timeout=120)
+        r.raise_for_status()
+        names = {n.strip().lstrip("*.").lower() for x in r.json() for n in x["name_value"].split()}
+        return ["https://" + n for n in names if word in n and "." in n]
+    except Exception as e:  # crt.sh sering timeout/502, lewati saja
+        print(f"crt.sh '{word}' gagal: {e}")
+        return []
+
+
+def from_bing(query):
+    # hasil pencarian Bing halaman 1: situs yang sedang aktif diiklankan/di-SEO
+    r = requests.get("https://www.bing.com/search", params={"q": query, "setlang": "id", "cc": "ID"}, timeout=30,
+                     headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                                            "(KHTML, like Gecko) Chrome/130.0 Safari/537.36", "Accept-Language": "id-ID"})
+    r.raise_for_status()
+    urls = re.findall(r"<cite>(https?://[^<\s]+)", r.text)  # link <h2> berupa redirect bing, <cite> berisi URL asli
+    return [html.unescape(u) for u in urls if not BING_SKIP.search(urlparse(u).hostname or "")]
+
+
+def from_hagezi():
+    # blocklist gambling HaGeZi (dirawat aktif), disaring ke domain berpola judol Indonesia
+    r = requests.get(HAGEZI_URL, timeout=120)
+    r.raise_for_status()
+    return ["https://" + d for d in r.text.split() if not d.startswith("#") and JUDOL_RE.search(d)]
+
+
+async def check(browser, url, shots, sem):
+    async with sem:
+        row = {"url": url, "domain": urlparse(url).hostname, "online": False, "blocked": False, "status": "", "final_url": "",
+               "title": "", "judi_score": 0, "keywords": "", "screenshot": "", "error": ""}
+        ctx = await browser.new_context(viewport={"width": 1280, "height": 800}, ignore_https_errors=True,
+                                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                                   "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+        page = await ctx.new_page()
+        try:
+            resp = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            await page.wait_for_timeout(3000)  # beri waktu JS/redirect render
+            row["status"] = resp.status if resp else ""
+            row["online"] = bool(resp and resp.status < 400)
+            row["final_url"] = page.url
+            row["title"] = (await page.title())[:200]
+            text = row["title"] + " " + await page.inner_text("body")
+            row["blocked"] = any(m in text.lower() for m in BLOCK_MARKERS)  # halaman blokir ISP/Komdigi
+            row["online"] = row["online"] and not row["blocked"]
+            hits, row["judi_score"] = score(text)
+            row["keywords"] = ", ".join(hits)
+            fn = shots / (re.sub(r"[^\w.-]", "_", row["domain"] or "x") + ".jpg")
+            await page.screenshot(path=str(fn), type="jpeg", quality=60)  # jpeg ~5x lebih kecil dari png
+            row["screenshot"] = f"screenshots/{fn.name}"
+        except Exception as e:
+            row["error"] = str(e).splitlines()[0][:200]
+        finally:
+            await ctx.close()
+        print(f"[{'BLOCKED' if row['blocked'] else 'ONLINE ' if row['online'] else 'OFFLINE'}] score={row['judi_score']:>3} {url}")
+        return row
+
+
+def write_report(rows, out):
+    good = [r for r in rows if r["online"] and r["judi_score"] >= MIN_SCORE]
+    with open(out / "untuk_komdigi.csv", "w", newline="") as f:
+        w = csv.writer(f); w.writerow(["domain", "url", "judul", "kata_kunci", "screenshot", "dicek"])
+        w.writerows([r["domain"], r["final_url"] or r["url"], r["title"], r["keywords"], r["screenshot"],
+                     out.name] for r in sorted(good, key=lambda r: -r["judi_score"]))
+    print(f"{len(good)} situs online & skor >= {MIN_SCORE} -> {out}/untuk_komdigi.csv")
+    cards = "".join(
+        f"<div class=c><a href='{html.escape(r['url'])}' rel=noreferrer>{html.escape(r['domain'] or '')}</a>"
+        f"<p><b>{'BLOCKED' if r['blocked'] else 'ONLINE' if r['online'] else 'OFFLINE'}</b> {r['status']} · skor {r['judi_score']}<br>"
+        f"{html.escape(r['title'])}<br><small>{html.escape(r['keywords'] or r['error'])}</small></p>"
+        + (f"<img loading=lazy src='{r['screenshot']}'>" if r["screenshot"] else "") + "</div>"
+        for r in sorted(rows, key=lambda r: (-r["online"], -r["judi_score"])))
+    (out / "report.html").write_text(
+        "<meta charset=utf-8><title>Judol Report</title><style>body{font-family:sans-serif;display:grid;"
+        "grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px;padding:12px}.c{border:1px solid #ccc;"
+        f"padding:8px}}img{{width:100%}}</style><h2 style='grid-column:1/-1'>{sum(r['online'] for r in rows)}/"
+        f"{len(rows)} online, {sum(r['blocked'] for r in rows)} diblokir</h2>{cards}")
+
+
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-q", "--query", action="append", help="query urlscan.io (boleh berulang); default: QUERIES")
+    ap.add_argument("-n", "--limit", type=int, default=500, help="maks URL per query urlscan")
+    ap.add_argument("-f", "--file", help="file URL (1 per baris) sebagai pengganti urlscan/crt.sh")
+    ap.add_argument("--no-crtsh", action="store_true", help="jangan ambil dari crt.sh")
+    ap.add_argument("--recheck", action="store_true", help="cek ulang domain yang sudah ada di output/ sebelumnya")
+    ap.add_argument("-c", "--concurrency", type=int, default=10)
+    a = ap.parse_args()
+
+    if a.file:
+        urls = [l.strip() for l in open(a.file) if l.strip()]
+    else:
+        urls = []
+        for q in a.query or QUERIES:
+            found = from_urlscan(q, a.limit); print(f"urlscan {q}: {len(found)}"); urls += found
+        if not a.no_crtsh and not a.query:
+            for w in CRTSH_WORDS:
+                found = from_crtsh(w); print(f"crt.sh {w}: {len(found)}"); urls += found
+    urls = [u if u.startswith("http") else "http://" + u for u in urls]
+    seen = set() if a.recheck else {r["domain"] for f in Path("output").glob("*/results.csv")
+                                    for r in csv.DictReader(open(f))}
+    uniq = {}
+    for u in urls:
+        d = urlparse(u).hostname
+        if d and d not in seen:
+            uniq.setdefault(d, u)
+    urls = list(uniq.values())
+    print(f"{len(urls)} domain baru untuk dicek ({len(seen)} sudah pernah dicek, dilewati)")
+    if not urls:
+        return
+    out = Path("output") / time.strftime("%Y%m%d-%H%M%S")
+    (out / "screenshots").mkdir(parents=True)
+    rows = []
+    with open(out / "results.csv", "w", newline="") as f:
+        w = None
+        async with async_playwright() as p:
+            browser = await p.chromium.launch()
+            sem = asyncio.Semaphore(a.concurrency)
+            for i, t in enumerate(asyncio.as_completed([check(browser, u, out / "screenshots", sem) for u in urls]), 1):
+                row = await t; rows.append(row)
+                if not w:
+                    w = csv.DictWriter(f, fieldnames=row.keys()); w.writeheader()
+                w.writerow(row); f.flush()  # simpan langsung, aman kalau proses terhenti
+                if i % 50 == 0:
+                    print(f"--- {i}/{len(urls)} selesai, {sum(r['online'] for r in rows)} online ---")
+            await browser.close()
+    write_report(rows, out)
+    print(f"Selesai: {out}/results.csv dan {out}/report.html")
+
+
+if __name__ == "__main__":
+    assert score("SLOT GACOR maxwin")[0] == ["slot", "gacor", "maxwin"]  # self-check
+    asyncio.run(main())
