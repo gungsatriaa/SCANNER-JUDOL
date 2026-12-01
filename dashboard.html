@@ -202,8 +202,8 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
       <div class="tools">
         <input type="search" id="q" placeholder="Cari domain" aria-label="Cari domain">
         <select id="min" aria-label="Skor minimum">
-          <option value="0">Semua skor</option>
-          <option value="15" selected>Skor 15 ke atas</option>
+          <option value="0" selected>Semua skor</option>
+          <option value="15">Skor 15 ke atas</option>
           <option value="30">Skor 30 ke atas</option>
           <option value="50">Skor 50 ke atas</option>
         </select>
@@ -251,7 +251,7 @@ const ago = (t, now = nowS()) => {
 const clock = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit"});
 const clockS = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
 let lastUpdate = 0;
-const view = {status:"online", q:"", min:15, batch:0, page:1};
+const view = {status:"online", q:"", min:0, batch:0, page:1};
 let S = null;
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3200); }
