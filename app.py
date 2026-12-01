@@ -27,7 +27,7 @@ DATA = Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))); (DATA
 PASSWORD = os.environ.get("ADMIN_PASSWORD") or exit("Isi ADMIN_PASSWORD di .env")
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 50))
 BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
-RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 60))
+RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 15))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
 KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
 KOMDIGI_DB = DATA / "komdigi.db"
@@ -214,7 +214,7 @@ async def recheck_loop():
         if batch_lock.locked():
             continue
         due = [r[0] for r in db.execute("SELECT domain FROM sites WHERE status='online' AND last_checked < ? "
-                                        "ORDER BY last_checked LIMIT ?", (time.time() - RECHECK_MIN * 60, CONCURRENCY))]
+                                        "ORDER BY last_checked LIMIT ?", (time.time() - RECHECK_MIN * 60, CONCURRENCY * 3))]  # ~30 situs/menit
         await asyncio.gather(*(check_one(app.state.browser, d, sem) for d in due), return_exceptions=True)
 
 

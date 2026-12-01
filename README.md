@@ -71,7 +71,7 @@ journalctl -u judol -f      # lihat log
 | `URLSCAN_API_KEY` | kosong | sangat disarankan; tanpa ini urlscan cepat kena limit |
 | `BATCH_SIZE` | 50 | jumlah link per batch |
 | `BATCH_MIN` | 5 | jarak batch otomatis (menit) |
-| `RECHECK_MIN` | 60 | situs yang masih online dicek ulang tiap sekian menit |
+| `RECHECK_MIN` | 15 | situs yang masih online dicek ulang tiap sekian menit |
 | `CONCURRENCY` | 10 | jumlah browser tab paralel; turunkan ke 5 kalau RAM 2 GB |
 
 Query pencarian dan kata kunci skor ada di `judol_scanner.py` (`QUERIES`, `BING_QUERIES`, `CRTSH_WORDS`, `KEYWORDS`, `MIN_SCORE`).
