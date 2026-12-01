@@ -220,7 +220,8 @@ async def recheck_loop():
 
 @asynccontextmanager
 async def lifespan(_):
-    db.execute("UPDATE sites SET status='pending' WHERE status='checking'"); db.commit()  # batch terputus saat restart
+    db.execute("UPDATE sites SET status='pending' WHERE status='checking'")  # batch terputus saat restart
+    db.execute("UPDATE batches SET finished=started WHERE finished IS NULL"); db.commit()
     if KOMDIGI_DB.exists():
         state["komdigi_updated"] = KOMDIGI_DB.stat().st_mtime
     async with async_playwright() as p:
