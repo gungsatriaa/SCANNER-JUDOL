@@ -338,12 +338,12 @@ COLS = ("domain,url,source,status,komdigi,final_url,title,score,keywords,screens
 
 
 @app.get("/")
-def index():
+async def index():
     return FileResponse(Path(__file__).with_name("dashboard.html"))
 
 
 @app.get("/api/state")
-def api_state():
+async def api_state():
     counts = dict(db.execute("SELECT status, COUNT(*) FROM sites GROUP BY status").fetchall())
     counts["pending"] = queue_size()
     counts["valid"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID}").fetchone()[0]
@@ -358,22 +358,24 @@ def api_state():
             "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
             "batch_size": BATCH_SIZE, "now": time.time(), "queue_max": QUEUE_MAX,
             "discovery_paused": PAUSE_FLAG.exists(), "concurrency": CONCURRENCY + RECHECK_CONCURRENCY,
-            "inflight": sorted(inflight.items(), key=lambda x: x[1])}
+            "inflight": sorted(inflight.items(), key=lambda x: x[1]),
+            "sent_n": db.execute("SELECT COUNT(*) FROM sent").fetchone()[0]}
 
 
+# semua handler async: berjalan berurutan di event loop, aman untuk satu koneksi sqlite bersama
 @app.get("/api/stream")
 async def api_stream():
     async def events():
         ev = asyncio.Event(); waiters.add(ev)
         try:
-            yield f"data: {json.dumps(api_state())}\n\n"
+            yield f"data: {json.dumps(await api_state())}\n\n"
             while True:
                 try:
                     await asyncio.wait_for(ev.wait(), 15)
                 except asyncio.TimeoutError:
                     pass  # tidak ada perubahan: tetap kirim data segar tiap 15 detik, sekaligus menjaga koneksi lewat nginx
                 await asyncio.sleep(0.4); ev.clear()  # gabungkan perubahan yang datang beruntun
-                yield f"data: {json.dumps(api_state())}\n\n"
+                yield f"data: {json.dumps(await api_state())}\n\n"
         finally:
             waiters.discard(ev)
     return StreamingResponse(events(), media_type="text/event-stream",
@@ -381,7 +383,7 @@ async def api_stream():
 
 
 @app.get("/api/sites")
-def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1, kind: str = "",
+async def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1, kind: str = "",
               region: str = ""):
     where, args = ["score >= ?", "domain LIKE ?"], [min_score, f"%{q}%"]
     if status == "valid":
@@ -422,7 +424,7 @@ async def api_check(domain: str):
 
 
 @app.post("/api/confirm/{domain}")
-def api_confirm(domain: str, status: str = Form(...)):
+async def api_confirm(domain: str, status: str = Form(...)):
     if status not in ("online", "blocked", "offline", "removed"):
         raise HTTPException(400, "Status harus online, blocked, offline, atau removed.")
     now = time.time()
@@ -438,7 +440,7 @@ def api_confirm(domain: str, status: str = Form(...)):
 
 
 @app.post("/api/kind/{domain}")
-def api_kind(domain: str, kind: str = Form(...)):
+async def api_kind(domain: str, kind: str = Form(...)):
     if kind not in ("judi", "artikel", "auto"):
         raise HTTPException(400, "Jenis harus judi, artikel, atau auto.")
     n = db.execute("UPDATE sites SET kind_manual=? WHERE domain=?", (None if kind == "auto" else kind, domain)).rowcount
@@ -450,7 +452,7 @@ def api_kind(domain: str, kind: str = Form(...)):
 
 
 @app.get("/links")
-def links_page():
+async def links_page():
     return FileResponse(Path(__file__).with_name("links.html"))
 
 
@@ -486,12 +488,12 @@ def valid_entries():
 
 
 @app.get("/links.txt")
-def links_txt():
+async def links_txt():
     return Response("\n".join(valid_entries().values()) + "\n", media_type="text/plain; charset=utf-8")
 
 
 @app.get("/api/entries")
-def api_entries():
+async def api_entries():
     sent = dict(db.execute("SELECT host, at FROM sent").fetchall())
     return {"unsent": [u for h, u in valid_entries().items() if h not in sent],
             "sent": [dict(r) for r in db.execute("SELECT url, at FROM sent ORDER BY at DESC, url")],
@@ -499,7 +501,7 @@ def api_entries():
 
 
 @app.post("/api/recheck-valid")
-def api_recheck_valid():
+async def api_recheck_valid():
     rc = state["recheck"]
     if rc["running"]:
         raise HTTPException(409, "Pengecekan masih berjalan. Tunggu sampai selesai.")
@@ -513,30 +515,34 @@ def api_recheck_valid():
 
 
 @app.post("/api/sent")
-def api_sent(urls: str = Form(...), undo: bool = Form(False)):
-    hosts = [(urlparse(u).hostname or "").removeprefix("www.") for u in urls.split()]
+async def api_sent(urls: str = Form(...), undo: bool = Form(False)):
+    pairs = [((urlparse(u).hostname or "").removeprefix("www."), u) for u in urls.split()]
+    claimed = []
     if undo:
-        db.executemany("DELETE FROM sent WHERE host=?", [(h,) for h in hosts])
+        db.executemany("DELETE FROM sent WHERE host=?", [(h,) for h, _ in pairs])
     else:
         now = time.time()
-        db.executemany("INSERT OR IGNORE INTO sent VALUES (?,?,?)", [(h, u, now) for h, u in zip(hosts, urls.split()) if h])
+        for h, u in pairs:  # INSERT per baris: link yang sudah diklaim anggota lain tidak ikut diberikan
+            if h and db.execute("INSERT OR IGNORE INTO sent VALUES (?,?,?)", (h, u, now)).rowcount:
+                claimed.append(u)
     db.commit()
-    return {"ok": True}
+    changed()  # halaman link anggota tim lain langsung diperbarui
+    return {"claimed": claimed}
 
 
 @app.post("/api/add")
-def api_add(urls: str = Form(...)):
+async def api_add(urls: str = Form(...)):
     return {"added": add_urls(urls.splitlines(), "manual")}
 
 
 @app.get("/screenshots/{name}")  # lewat route agar ikut dilindungi password
-def shot(name: str):
+async def shot(name: str):
     f = DATA / "screenshots" / Path(name).name
     return FileResponse(f) if f.is_file() else Response(status_code=404)
 
 
 @app.get("/export.csv")
-def export():
+async def export():
     f = io.StringIO(); w = csv.writer(f)
     w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber", "konfirmasi_manual", "tanda_situs_judi"])
     for r in db.execute(f"SELECT * FROM sites WHERE {VALID} ORDER BY score DESC"):

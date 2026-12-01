@@ -109,10 +109,17 @@ document.addEventListener("click", async e => {
   const b = e.target.closest(".copy, .undo"); if (!b) return;
   const urls = b.closest(".group").dataset.urls, undo = b.classList.contains("undo");
   b.disabled = true;
-  if (!undo) await copyText(urls);
+  // klaim ke server dulu, baru salin: kalau dua anggota menekan bersamaan, tiap link hanya diberikan ke satu orang
   const r = await fetch("/api/sent", {method: "POST", body: new URLSearchParams({urls, undo})});
-  toast(!r.ok ? "Gagal menyimpan tanda. Coba lagi." : undo ? "Kelompok dikembalikan ke daftar belum dikirim."
-                : `${urls.split("\n").length} link tersalin. Tempel di form submit.`);
+  const claimed = r.ok ? (await r.json()).claimed : [], asked = urls.split("\n").length;
+  if (!r.ok) toast("Gagal menyimpan tanda. Coba lagi.");
+  else if (undo) toast("Kelompok dikembalikan ke daftar belum dikirim.");
+  else if (!claimed.length) toast("Kelompok ini baru saja disalin anggota tim lain. Ambil kelompok berikutnya.");
+  else {
+    await copyText(claimed.join("\n"));
+    toast(claimed.length < asked ? `${claimed.length} link tersalin. ${asked - claimed.length} lainnya sudah diambil anggota lain.`
+                                 : `${claimed.length} link tersalin. Tempel di form submit.`);
+  }
   load();
 });
 $("recheck").onclick = async () => {
@@ -122,7 +129,14 @@ $("recheck").onclick = async () => {
   toast(r.ok ? (d.total ? `Mengecek ulang ${d.total} link.` : "Tidak ada link yang perlu dicek.") : d.detail || "Gagal memulai pengecekan.");
   load();
 };
-load();  // memuat ulang sendiri: tiap 3 detik saat pengecekan berjalan, tiap 30 detik selain itu
+load();  // cadangan: tiap 3 detik saat pengecekan berjalan, tiap 30 detik selain itu
+// realtime: muat ulang begitu ada link yang disalin anggota lain atau jumlah link valid berubah
+let seen = "", reloadTimer;
+const es = new EventSource("/api/stream");
+es.onmessage = e => {
+  const S = JSON.parse(e.data), key = `${S.sent_n}|${S.counts.valid}`;
+  if (key !== seen) { seen = key; clearTimeout(reloadTimer); reloadTimer = setTimeout(load, 400); }
+};
 </script>
 </body>
 </html>
