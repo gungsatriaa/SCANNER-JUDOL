@@ -2,11 +2,13 @@
 
 - Batch      : tiap BATCH_MIN menit (atau tombol "Ambil 50 link") ambil BATCH_SIZE link baru, cek status + screenshot
 - Discovery  : sumber dirotasi (urlscan, Bing, crt.sh) agar tidak kena rate limit; HaGeZi tiap hari
+- Antrean    : maksimal QUEUE_MAX link; kalau penuh, pencarian dijeda sampai antrean habis
+- Realtime   : dashboard menerima perubahan lewat Server-Sent Events (/api/stream)
 - Komdigi    : daftar trustpositif diunduh tiap hari ke komdigi.db, domain baru langsung dicocokkan
 - Recheck    : situs yang masih online dicek ulang tiap RECHECK_MIN menit saat tidak ada batch berjalan
 Jalankan (1 worker saja, karena worker latar ada di dalam proses): uvicorn app:app --host 127.0.0.1 --port 8000
 """
-import asyncio, csv, io, os, secrets, sqlite3, time
+import asyncio, csv, io, json, os, secrets, sqlite3, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -17,7 +19,7 @@ for line in Path(__file__).with_name(".env").read_text().splitlines() if Path(__
 
 import requests
 from fastapi import Depends, FastAPI, Form, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from playwright.async_api import async_playwright
 
@@ -29,8 +31,10 @@ BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 50))
 BATCH_MIN = float(os.environ.get("BATCH_MIN", 5))
 RECHECK_MIN = int(os.environ.get("RECHECK_MIN", 15))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 10))
+QUEUE_MAX = int(os.environ.get("QUEUE_MAX", 50_000))
 KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
 KOMDIGI_DB = DATA / "komdigi.db"
+PAUSE_FLAG = DATA / "pencarian_dijeda"  # file penanda, agar status jeda bertahan saat restart
 PRIORITY = "CASE source WHEN 'manual' THEN 0 WHEN 'bing' THEN 1 WHEN 'urlscan' THEN 2 WHEN 'crtsh' THEN 3 ELSE 4 END"
 
 db = sqlite3.connect(DATA / "judol.db", check_same_thread=False)
@@ -54,8 +58,17 @@ JOBS = ([("urlscan", q) for q in js.QUERIES] + [("bing", q) for q in js.BING_QUE
         + [("crtsh", w) for w in js.CRTSH_WORDS])
 
 
+waiters = set()  # satu Event per dashboard yang sedang terbuka
+
+
+def changed():
+    for e in list(waiters):
+        e.set()
+
+
 def note(msg):
     print(msg, flush=True); log.insert(0, [time.time(), msg]); del log[40:]
+    changed()
 
 
 # ---------- Komdigi ----------
@@ -112,7 +125,8 @@ async def daily_loop():
                 note(f"Gagal mengunduh daftar Komdigi (percobaan {attempt + 1} dari 3): {e}")
                 await asyncio.sleep(60)
         try:
-            note(f"HaGeZi: {add_urls(await asyncio.to_thread(js.from_hagezi), 'hagezi')} domain baru")
+            if discovery_allowed():
+                note(f"HaGeZi: {add_urls(await asyncio.to_thread(js.from_hagezi), 'hagezi')} domain baru")
         except Exception as e:
             note(f"HaGeZi gagal: {e}")
         await asyncio.sleep(24 * 3600)
@@ -120,20 +134,41 @@ async def daily_loop():
 
 # ---------- Discovery ----------
 def add_urls(urls, source):
-    new = []
+    found = {}
     for u in urls:
         u = u.strip()
         u = u if u.startswith("http") else "http://" + u
         d = (urlparse(u).hostname or "").lower()
-        if "." in d and db.execute("INSERT OR IGNORE INTO sites(domain,url,source,first_seen) VALUES(?,?,?,?)",
-                                   (d, u, source, time.time())).rowcount:
-            new.append(d)
+        if "." in d:
+            found.setdefault(d, u)
+    listed = komdigi_listed(found)  # yang sudah diblokir resmi langsung dicatat, tidak masuk antrean
+    room = float("inf") if source == "manual" else QUEUE_MAX - queue_size()  # link manual selalu diterima
+    new, now = 0, time.time()
+    for d, u in found.items():
+        if d not in listed and room <= 0:
+            continue
+        if db.execute("INSERT OR IGNORE INTO sites(domain,url,source,first_seen,status,komdigi) VALUES(?,?,?,?,?,?)",
+                      (d, u, source, now, "blocked" if d in listed else "pending", int(d in listed))).rowcount \
+                and d not in listed:
+            new += 1; room -= 1
     db.commit()
-    mark_komdigi(new)  # yang sudah diblokir resmi tidak perlu masuk antrean
-    return len(new)
+    discovery_allowed()  # perbarui status jeda kalau antrean baru saja penuh
+    changed()
+    return new
+
+
+def discovery_allowed():
+    q = queue_size()
+    if q == 0 and PAUSE_FLAG.exists():
+        PAUSE_FLAG.unlink(); note("Antrean habis, pencarian link dilanjutkan.")
+    elif q >= QUEUE_MAX and not PAUSE_FLAG.exists():
+        PAUSE_FLAG.touch(); note(f"Antrean penuh ({q:,} link). Pencarian link dijeda sampai antrean habis.")
+    return not PAUSE_FLAG.exists()
 
 
 async def discover_step():
+    if not discovery_allowed():
+        return
     src, arg = JOBS[state["cursor"] % len(JOBS)]
     state["cursor"] += 1
     fn = {"urlscan": lambda: js.from_urlscan(arg, 100), "bing": lambda: js.from_bing(arg),
@@ -163,12 +198,13 @@ async def check_one(browser, domain, sem):
                (status, str(r["status"]), r["final_url"], r["title"], r["judi_score"], r["keywords"], r["error"],
                 r["screenshot"], now, status, now, domain))
     db.commit()
+    changed()
 
 
 async def run_batch(trigger):
     async with batch_lock:
         for _ in range(len(JOBS)):  # isi antrean sampai cukup, maksimal satu putaran sumber
-            if queue_size() >= BATCH_SIZE:
+            if queue_size() >= BATCH_SIZE or not discovery_allowed():
                 break
             await discover_step()
         if trigger == "auto":
@@ -258,7 +294,27 @@ def api_state():
                for r in db.execute("SELECT * FROM batches ORDER BY id DESC LIMIT 8")]
     return {"counts": counts, "running": state["batch"], "batch_id": bid, "cells": cells, "batches": batches,
             "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
-            "batch_size": BATCH_SIZE, "now": time.time()}
+            "batch_size": BATCH_SIZE, "now": time.time(), "queue_max": QUEUE_MAX,
+            "discovery_paused": PAUSE_FLAG.exists()}
+
+
+@app.get("/api/stream")
+async def api_stream():
+    async def events():
+        ev = asyncio.Event(); waiters.add(ev)
+        try:
+            yield f"data: {json.dumps(api_state())}\n\n"
+            while True:
+                try:
+                    await asyncio.wait_for(ev.wait(), 15)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"; continue  # jaga koneksi tetap hidup lewat proxy nginx
+                await asyncio.sleep(0.4); ev.clear()  # gabungkan perubahan yang datang beruntun
+                yield f"data: {json.dumps(api_state())}\n\n"
+        finally:
+            waiters.discard(ev)
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/sites")

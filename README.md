@@ -73,6 +73,7 @@ journalctl -u judol -f      # lihat log
 | `BATCH_MIN` | 5 | jarak batch otomatis (menit) |
 | `RECHECK_MIN` | 15 | situs yang masih online dicek ulang tiap sekian menit |
 | `CONCURRENCY` | 10 | jumlah browser tab paralel; turunkan ke 5 kalau RAM 2 GB |
+| `QUEUE_MAX` | 50000 | batas link di antrean; kalau penuh, pencarian dijeda sampai antrean habis (link manual tetap diterima) |
 
 Query pencarian dan kata kunci skor ada di `judol_scanner.py` (`QUERIES`, `BING_QUERIES`, `CRTSH_WORDS`, `KEYWORDS`, `MIN_SCORE`).
 Script CLI `judol_scanner.py` masih bisa dipakai terpisah.

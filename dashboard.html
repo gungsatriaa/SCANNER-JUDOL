@@ -25,6 +25,10 @@ button,input,textarea,select{font:inherit;color:inherit}
 header{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap}
 h1{font-size:2rem;line-height:1;font-weight:800;letter-spacing:-.02em;margin:0}
 .sub{color:var(--muted);margin:.4rem 0 0}
+.live{display:inline-flex;align-items:center;gap:6px;margin-right:10px;color:var(--ink);font-weight:600}
+.live i{width:8px;height:8px;border-radius:50%;background:var(--offline)}
+.live.on i{background:var(--blocked);box-shadow:0 0 0 3px rgba(23,121,90,.18)}
+.paused{margin-top:10px;padding:8px 12px;border-radius:var(--radius-s);background:#F6ECDB;color:#6E4708;font-size:.9rem;display:none}
 .export{display:inline-flex;align-items:center;gap:8px;background:var(--ink);color:#fff;text-decoration:none;
   padding:10px 16px;border-radius:var(--radius-s);font-weight:600}
 .export:hover{background:#2E3A49}
@@ -136,7 +140,7 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
   <header>
     <div>
       <h1>Judol Monitor</h1>
-      <p class="sub" id="sub">Memuat data…</p>
+      <p class="sub"><span class="live" id="live"><i></i><span>Menyambung…</span></span><span id="sub">Memuat data…</span></p>
     </div>
     <div class="actions">
       <a class="export secondary" href="/links">Lihat link valid (.txt)</a>
@@ -147,6 +151,7 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
   <section class="overview" aria-label="Ringkasan status">
     <div class="bar" id="bar" aria-hidden="true"></div>
     <div class="legend" id="legend" role="group" aria-label="Saring menurut status"></div>
+    <p class="paused" id="paused"></p>
   </section>
 
   <div class="layout">
@@ -243,9 +248,12 @@ function renderState(){
       <i class="dot" style="background:${STATUS[k].color}"></i><b>${(c[k]||0).toLocaleString("id-ID")}</b>${STATUS[k].label}</button>`).join("")
     + `<button aria-pressed="${view.status==='all'}" data-s="all"><b>${(Object.entries(c).filter(([k])=>k!=="pending").reduce((a,[,v])=>a+v,0)).toLocaleString("id-ID")}</b>Semua yang sudah dicek</button>`;
   $("sub").textContent = S.komdigi_updated
-    ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}. Halaman ini memperbarui diri sendiri.`
+    ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}.`
     : "Daftar blokir Komdigi sedang diunduh untuk pertama kali.";
 
+  $("paused").style.display = S.discovery_paused ? "block" : "none";
+  $("paused").textContent = `Antrean sudah mencapai batas ${S.queue_max.toLocaleString("id-ID")} link, jadi pencarian link baru dijeda. `
+    + `Pencarian lanjut otomatis setelah semua link di antrean selesai dicek. Link yang ditambahkan manual tetap diterima.`;
   const done = S.cells.filter(x => x.status !== "checking").length;
   const b = S.batches.find(x => x.id === S.batch_id);
   $("batch-title").textContent = S.batch_id ? `Batch #${S.batch_id}` : "Batch";
@@ -316,9 +324,27 @@ async function loadSites(append=false){
 }
 
 async function refresh(){
-  try { const prevRunning = S?.running; S = await api("/api/state"); renderState();
-        if (prevRunning && !S.running) loadSites(); }
+  try { S = await api("/api/state"); renderState(); }
   catch(e){ $("sub").textContent = `Tidak bisa menghubungi server: ${e.message}`; }
+}
+
+// Realtime: server mengirim status setiap ada perubahan (situs selesai dicek, batch mulai/selesai, aktivitas baru)
+let es, listTimer;
+function setLive(on){
+  $("live").classList.toggle("on", on);
+  $("live").lastElementChild.textContent = on ? "Langsung" : "Menyambung ulang…";
+}
+function scheduleList(){  // muat ulang daftar paling sering 1x per 1,5 detik, dan tidak mengganggu yang sedang dibaca
+  clearTimeout(listTimer);
+  listTimer = setTimeout(() => {
+    if (view.page === 1 && !$("q").matches(":focus") && !$("viewer").open) loadSites();
+  }, 1500);
+}
+function connect(){
+  es = new EventSource("/api/stream");
+  es.onopen = () => setLive(true);
+  es.onmessage = e => { S = JSON.parse(e.data); renderState(); setLive(true); scheduleList(); };
+  es.onerror = () => setLive(false);  // EventSource menyambung ulang sendiri
 }
 
 $("legend").addEventListener("click", e => { const b=e.target.closest("button"); if(!b) return;
@@ -361,10 +387,9 @@ $("list").addEventListener("click", async e => {
 $("viewer-close").onclick = () => $("viewer").close();
 $("viewer").addEventListener("click", e => { if (e.target === $("viewer")) $("viewer").close(); });
 
-refresh(); loadSites();
-setInterval(refresh, 3000);
+connect(); loadSites();
 setInterval(tickNext, 1000);
-setInterval(() => { if (!document.hidden && view.page === 1 && !$("q").matches(":focus")) loadSites(); }, 20000);
+setInterval(() => { if (es.readyState !== EventSource.OPEN) refresh(); }, 5000);  // cadangan kalau koneksi langsung putus
 </script>
 </body>
 </html>
