@@ -46,11 +46,17 @@ CREATE TABLE IF NOT EXISTS sites (domain TEXT PRIMARY KEY, url TEXT, source TEXT
 CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, trigger TEXT, started REAL, finished REAL, total INTEGER);
 CREATE INDEX IF NOT EXISTS sites_status ON sites(status, komdigi);
 CREATE INDEX IF NOT EXISTS sites_batch ON sites(batch_id);""")
-if "manual" not in [r[1] for r in db.execute("PRAGMA table_info(sites)")]:  # migrasi DB yang sudah ada
+cols = [r[1] for r in db.execute("PRAGMA table_info(sites)")]  # migrasi DB yang sudah ada
+if "manual" not in cols:
     db.executescript("ALTER TABLE sites ADD COLUMN manual TEXT; ALTER TABLE sites ADD COLUMN manual_at REAL;")
+if "kind" not in cols:
+    db.executescript("ALTER TABLE sites ADD COLUMN kind TEXT; ALTER TABLE sites ADD COLUMN signals TEXT;"
+                     "ALTER TABLE sites ADD COLUMN kind_manual TEXT;"
+                     "UPDATE sites SET last_checked=0 WHERE status='online';")  # klasifikasi ulang secepatnya
 db.commit()
-# link valid = masih online, belum di trustpositif, dan skor cukup atau sudah dikonfirmasi manual oleh panitia
-VALID = f"status='online' AND komdigi=0 AND (score>={js.MIN_SCORE} OR manual='online')"
+KIND = "COALESCE(kind_manual, kind)"  # penilaian panitia menang atas klasifikasi otomatis
+# link valid = situs judi (bukan artikel/blog) yang masih online, belum di trustpositif, atau dikonfirmasi manual
+VALID = f"status='online' AND komdigi=0 AND ({KIND}='judi' OR manual='online')"
 
 log, state = [], {"next_auto": 0, "batch": None, "komdigi_updated": None, "cursor": 0}
 batch_lock = asyncio.Lock()
@@ -199,9 +205,11 @@ async def check_one(browser, domain, sem):
         status = manual
     now = time.time()
     db.execute("""UPDATE sites SET status=?, http_status=?, final_url=?, title=?, score=?, keywords=?, error=?,
+                  kind=COALESCE(NULLIF(?,''), kind), signals=COALESCE(NULLIF(?,''), signals),
                   screenshot=COALESCE(NULLIF(?,''), screenshot), last_checked=?,
                   last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
                (status, str(r["status"]), r["final_url"], r["title"], r["judi_score"], r["keywords"], r["error"],
+                r["kind"], r["signals"],
                 r["screenshot"], now, status, now, domain))
     db.commit()
     changed()
@@ -281,7 +289,7 @@ def auth(c: HTTPBasicCredentials = Depends(HTTPBasic())):
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
 COLS = ("domain,url,source,status,komdigi,final_url,title,score,keywords,screenshot,error,first_seen,last_checked,"
-        "batch_id,manual,manual_at")
+        "batch_id,manual,manual_at,kind,signals,kind_manual")
 
 
 @app.get("/")
@@ -293,6 +301,7 @@ def index():
 def api_state():
     counts = dict(db.execute("SELECT status, COUNT(*) FROM sites GROUP BY status").fetchall())
     counts["pending"] = queue_size()
+    counts["valid"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID}").fetchone()[0]
     bid = state["batch"] or (db.execute("SELECT MAX(id) FROM batches").fetchone()[0])
     cells = [dict(r) for r in db.execute("SELECT domain, status FROM sites WHERE batch_id=? ORDER BY domain", (bid,))] if bid else []
     batches = [dict(r) | {"online": db.execute("SELECT COUNT(*) FROM sites WHERE batch_id=? AND status='online'",
@@ -325,10 +334,16 @@ async def api_stream():
 
 
 @app.get("/api/sites")
-def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1):
+def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1, kind: str = ""):
     where, args = ["score >= ?", "domain LIKE ?"], [min_score, f"%{q}%"]
-    if status != "all":
+    if status == "valid":
+        where.append(VALID)
+    elif status == "all":
+        where.append("status != 'removed'")
+    else:
         where.append("status = ?"); args.append(status)
+    if kind:
+        where.append(f"{KIND} = ?"); args.append(kind)
     if batch:
         where.append("batch_id = ?"); args.append(batch)
     w = " AND ".join(where)
@@ -358,8 +373,8 @@ async def api_check(domain: str):
 
 @app.post("/api/confirm/{domain}")
 def api_confirm(domain: str, status: str = Form(...)):
-    if status not in ("online", "blocked", "offline"):
-        raise HTTPException(400, "Status harus online, blocked, atau offline.")
+    if status not in ("online", "blocked", "offline", "removed"):
+        raise HTTPException(400, "Status harus online, blocked, offline, atau removed.")
     now = time.time()
     n = db.execute("""UPDATE sites SET status=?, manual=?, manual_at=?,
                       last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
@@ -367,7 +382,19 @@ def api_confirm(domain: str, status: str = Form(...)):
     db.commit()
     if not n:
         raise HTTPException(404, "Domain tidak ada di database.")
-    note(f"Konfirmasi manual: {domain} ditandai {status}")
+    note(f"{domain} dihapus dari daftar" if status == "removed" else f"Konfirmasi manual: {domain} ditandai {status}")
+    return dict(db.execute(f"SELECT {COLS} FROM sites WHERE domain=?", (domain,)).fetchone())
+
+
+@app.post("/api/kind/{domain}")
+def api_kind(domain: str, kind: str = Form(...)):
+    if kind not in ("judi", "artikel", "auto"):
+        raise HTTPException(400, "Jenis harus judi, artikel, atau auto.")
+    n = db.execute("UPDATE sites SET kind_manual=? WHERE domain=?", (None if kind == "auto" else kind, domain)).rowcount
+    db.commit()
+    if not n:
+        raise HTTPException(404, "Domain tidak ada di database.")
+    note(f"Konfirmasi manual: {domain} ditandai {'situs judi' if kind == 'judi' else 'artikel/bukan judi' if kind == 'artikel' else 'otomatis'}")
     return dict(db.execute(f"SELECT {COLS} FROM sites WHERE domain=?", (domain,)).fetchone())
 
 
@@ -396,10 +423,10 @@ def shot(name: str):
 @app.get("/export.csv")
 def export():
     f = io.StringIO(); w = csv.writer(f)
-    w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber", "konfirmasi_manual"])
+    w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber", "konfirmasi_manual", "tanda_situs_judi"])
     for r in db.execute(f"SELECT * FROM sites WHERE {VALID} ORDER BY score DESC"):
         w.writerow([r["domain"], r["final_url"] or r["url"], r["title"], r["keywords"], r["score"], r["screenshot"],
                     time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_online"])), r["source"],
-                    "ya" if r["manual"] == "online" else ""])
+                    "ya" if r["manual"] == "online" or r["kind_manual"] == "judi" else "", r["signals"]])
     return Response(f.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=judol_{time.strftime('%Y%m%d_%H%M')}.csv"})

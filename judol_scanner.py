@@ -42,6 +42,59 @@ MIN_SCORE = 15  # ambang skor untuk masuk daftar pengajuan Komdigi
 BLOCK_MARKERS = ["trustpositif", "internetpositif", "konten terlarang", "internet positif", "aduankonten"]
 
 
+# --- membedakan situs judi sungguhan dari artikel/blog yang sekadar membahas judi ---
+PAYMENT_RE = re.compile(r"\b(qris|dana|ovo|gopay|linkaja|shopeepay|bca|bri|bni|mandiri|cimb|pulsa|e-?wallet)\b")
+PROVIDER_RE = re.compile(r"pragmatic|pg ?soft|habanero|joker ?123|spadegaming|microgaming|playtech|cq9|jili|live22|"
+                         r"idn ?(?:slot|poker|live)|sbobet|nolimit ?city|yggdrasil|fachai|top ?trend")
+OPERATOR_RE = re.compile(r"minimal deposit|min(?:imal)? depo|bonus new member|link alternatif|situs resmi|rtp live|"
+                         r"withdraw|\bwd\b|live ?chat|customer service|cs 24|daftar sekarang|login sekarang|klaim bonus")
+BLOG_RE = re.compile(r"recent posts|posted on|leave a reply|tinggalkan balasan|baca juga|read more|baca selengkapnya|"
+                     r"artikel terkait|related posts|postingan terbaru|komentar terbaru|diterbitkan|penulis:")
+ANTI_RE = re.compile(r"bahaya|dampak|kecanduan|menjauh|berhenti|rehabilitasi|ditangkap|polisi|pemberantasan|satgas|"
+                     r"jerat hukum|pidana|korban judi|cara berhenti")
+PAGE_FEATURES_JS = """() => {
+  const label = e => [e.innerText, e.value, e.title, e.getAttribute('aria-label'),
+                      ...[...e.querySelectorAll('img')].map(i => i.alt)].filter(Boolean).join(' ').trim().toLowerCase();
+  const cta = [...document.querySelectorAll('a,button,input[type=submit],input[type=button]')].filter(e => {
+    const t = label(e), h = (e.getAttribute('href') || '').toLowerCase();
+    // teks harus persis tombol aksi; link harus menuju halaman daftar/login, bukan artikel yang judulnya memuat kata itu
+    return /^(daftar|login|masuk|register|sign ?up|join|join now|daftar sekarang|login sekarang|daftar disini|login disini|daftar & login|login & daftar|daftar akun|login alternatif)$/.test(t.replace(/\\s+/g, ' '))
+        || /\\/(daftar|register|signup|sign-up|login)(\\/|\\?|\\.|#|$)/.test(h);
+  }).length;
+  return {password: !!document.querySelector('input[type=password]'), cta,
+          articles: document.querySelectorAll('article').length,
+          comments: !!document.querySelector('#comments,.comments-area,#respond,.comment-form,.comment-list'),
+          og_article: (document.querySelector('meta[property="og:type"]') || {}).content === 'article'};
+}"""
+
+
+def classify(text, f, domain=""):
+    """Kembalikan (jenis, tanda): jenis = judi | artikel | meragukan | bukan."""
+    t = text.lower()
+    pay = sorted(set(PAYMENT_RE.findall(t)))
+    prov = sorted({m.replace(" ", "") for m in PROVIDER_RE.findall(t)})
+    op_words = sorted(set(OPERATOR_RE.findall(t)))
+    blog_words, anti = sorted(set(BLOG_RE.findall(t))), sorted(set(ANTI_RE.findall(t)))
+    op = (3 * f["password"] + 2 * min(f["cta"], 3) + min(len(pay), 3) + min(len(prov), 3) + min(len(op_words), 3))
+    blog = (2 * (f["articles"] >= 2) + 2 * (f["articles"] >= 5) + 2 * f["comments"] + f["og_article"] + min(len(blog_words), 3) + min(len(anti), 3))
+    signs = ([f"form login"] if f["password"] else []) + ([f"tombol daftar/login ({f['cta']})"] if f["cta"] else []) \
+        + ([f"pembayaran: {', '.join(pay[:4])}"] if pay else []) + ([f"provider: {', '.join(prov[:4])}"] if prov else []) \
+        + ([f"istilah: {', '.join(op_words[:3])}"] if op_words else []) \
+        + ([f"ciri artikel: {', '.join(blog_words[:3] + anti[:3])}"] if blog_words or anti else [])
+    if op >= 5 and op > blog:
+        kind = "judi"
+    elif blog >= 3 and blog >= op:
+        kind = "artikel"
+    elif op >= 3:
+        kind = "meragukan"
+    else:
+        kind = "bukan"
+    # halaman promosi yang menyamar (mis. "ulasan APK") tanpa tombol daftar: serahkan ke panitia, jangan dibuang
+    if kind == "bukan" and JUDOL_RE.search(domain) and len(score(text)[0]) >= 2:
+        kind = "meragukan"; signs.append("nama domain berpola judol")
+    return kind, "; ".join(signs)
+
+
 def score(text):
     t = text.lower()
     hits = [k for k in KEYWORDS if k in t]
@@ -101,7 +154,7 @@ def from_hagezi():
 async def check(browser, url, shots, sem):
     async with sem:
         row = {"url": url, "domain": urlparse(url).hostname, "online": False, "blocked": False, "status": "", "final_url": "",
-               "title": "", "judi_score": 0, "keywords": "", "screenshot": "", "error": ""}
+               "title": "", "judi_score": 0, "keywords": "", "kind": "", "signals": "", "screenshot": "", "error": ""}
         ctx = await browser.new_context(viewport={"width": 1280, "height": 800}, ignore_https_errors=True,
                                         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                                                    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
@@ -118,6 +171,7 @@ async def check(browser, url, shots, sem):
             row["online"] = row["online"] and not row["blocked"]
             hits, row["judi_score"] = score(text)
             row["keywords"] = ", ".join(hits)
+            row["kind"], row["signals"] = classify(text, await page.evaluate(PAGE_FEATURES_JS), row["domain"] or "")
             fn = shots / (re.sub(r"[^\w.-]", "_", row["domain"] or "x") + ".jpg")
             await page.screenshot(path=str(fn), type="jpeg", quality=60)  # jpeg ~5x lebih kecil dari png
             row["screenshot"] = f"screenshots/{fn.name}"
@@ -202,4 +256,9 @@ async def main():
 
 if __name__ == "__main__":
     assert score("SLOT GACOR maxwin")[0] == ["slot", "gacor", "maxwin"]  # self-check
+    nf = {"password": False, "cta": 0, "articles": 0, "comments": False, "og_article": False}
+    assert classify("Slot gacor deposit QRIS DANA pragmatic pg soft bonus new member", nf | {"password": True, "cta": 2})[0] == "judi"
+    assert classify("Menjauh dari judi online: bahaya kecanduan. Recent Posts. Baca juga", nf | {"articles": 3})[0] == "artikel"
+    assert classify("zorototo APK download slot togel resmi", nf, "zorototo11.com")[0] == "meragukan"
+    assert classify("Default Web Site Page", nf, "zorototo434jpx.site")[0] == "bukan"
     asyncio.run(main())

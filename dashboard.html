@@ -41,6 +41,11 @@ h1{font-size:2rem;line-height:1;font-weight:800;letter-spacing:-.02em;margin:0}
 .confirm button:hover{border-color:var(--ink)}
 .confirm button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}
 .tag.manual{background:var(--ink)}
+.kind{font-size:.86rem;margin:0 0 4px;color:var(--muted)}
+.kind b{color:var(--ink)}
+.kind-judi b{color:var(--online)}
+.recheck.remove{color:var(--online);border-color:transparent}
+.recheck.remove:hover{border-color:var(--online)}
 
 /* overview bar: the bar itself is the status filter */
 .overview{margin:28px 0 32px}
@@ -63,7 +68,7 @@ aside{position:sticky;top:20px;display:flex;flex-direction:column;gap:28px}
 .grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin:18px 0}
 .cell{aspect-ratio:1;border-radius:2px;background:var(--line)}
 .cell.waiting{background:#C9D6EA}
-.cell.open{background:var(--checking);animation:pulse 1.1s ease-in-out infinite alternate}
+.cell.open{background:var(--checking)}
 .facts{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:14px 0 0;font-size:.9rem}
 .facts dt{color:var(--muted)}
 .facts dd{margin:0;text-align:right;font-weight:600}
@@ -74,8 +79,7 @@ aside{position:sticky;top:20px;display:flex;flex-direction:column;gap:28px}
 .inflight ul{list-style:none;margin:0;padding:0;max-height:150px;overflow:auto}
 .inflight li{display:flex;justify-content:space-between;gap:8px;padding:2px 0;color:var(--muted)}
 .inflight li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
-@keyframes pulse{from{opacity:.35}to{opacity:1}}
-@media (prefers-reduced-motion:reduce){.cell.open{animation:none}.bar span{transition:none}}
+@media (prefers-reduced-motion:reduce){.bar span{transition:none}}
 .request{width:100%;padding:12px;border:0;border-radius:var(--radius-s);background:var(--online);color:#fff;
   font-weight:700;font-size:1rem;cursor:pointer}
 .request:hover:not(:disabled){background:#A51628}
@@ -232,7 +236,10 @@ const STATUS = {
   offline:  {label:"Offline",        color:"var(--offline)"},
   pending:  {label:"Antre",          color:"var(--pending)"},
   checking: {label:"Sedang dicek",   color:"var(--checking)"},
+  removed:  {label:"Dihapus",        color:"#B4BCC7"},
+  valid:    {label:"Situs judi valid", color:"var(--ink)"},
 };
+const KIND = {judi:"Situs judi", artikel:"Artikel/blog", meragukan:"Perlu dicek", bukan:"Bukan judi"};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let clockOffset = 0;  // selisih jam server dan jam browser, agar hitungan waktu akurat
@@ -251,7 +258,7 @@ const ago = (t, now = nowS()) => {
 const clock = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit"});
 const clockS = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
 let lastUpdate = 0;
-const view = {status:"online", q:"", min:0, batch:0, page:1};
+const view = {status:"valid", q:"", min:0, batch:0, page:1};
 let S = null;
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3200); }
@@ -263,12 +270,12 @@ async function api(path, opts){
 }
 
 function renderState(){
-  const c = S.counts, total = Object.values(c).reduce((a,b)=>a+b,0) || 1;
-  const order = ["online","blocked","offline","pending"];
+  const c = S.counts, order = ["online","blocked","offline","pending"];
+  const total = [...order, "checking"].reduce((a,k)=>a+(c[k]||0),0) || 1;
   $("bar").innerHTML = [...order, "checking"].map(k => `<span style="width:${(c[k]||0)/total*100}%;background:${STATUS[k].color}"></span>`).join("");
-  $("legend").innerHTML = order.map(k => `<button aria-pressed="${view.status===k}" data-s="${k}">
+  $("legend").innerHTML = ["valid", ...order, "removed"].map(k => `<button aria-pressed="${view.status===k}" data-s="${k}">
       <i class="dot" style="background:${STATUS[k].color}"></i><b>${(c[k]||0).toLocaleString("id-ID")}</b>${STATUS[k].label}</button>`).join("")
-    + `<button aria-pressed="${view.status==='all'}" data-s="all"><b>${(Object.entries(c).filter(([k])=>k!=="pending").reduce((a,[,v])=>a+v,0)).toLocaleString("id-ID")}</b>Semua yang sudah dicek</button>`;
+    + `<button aria-pressed="${view.status==='all'}" data-s="all"><b>${["online","blocked","offline"].reduce((a,k)=>a+(c[k]||0),0).toLocaleString("id-ID")}</b>Semua yang sudah dicek</button>`;
   $("sub").textContent = S.komdigi_updated
     ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}.`
     : "Daftar blokir Komdigi sedang diunduh untuk pertama kali.";
@@ -280,11 +287,16 @@ function renderState(){
   $("batch-title").textContent = S.batch_id ? `Batch #${S.batch_id}` : "Batch";
   const open = new Set(S.inflight.map(([d]) => d));
   const n = Math.max(S.batch_size, S.cells.length);
-  $("cells").innerHTML = Array.from({length:n}, (_, i) => {
+  const grid = $("cells");  // kotak diperbarui di tempat, bukan digambar ulang, agar tidak berkedip
+  if (grid.children.length !== n) grid.innerHTML = '<span class="cell"></span>'.repeat(n);
+  [...grid.children].forEach((el, i) => {
     const x = S.cells[i];
-    const cls = !x ? "" : x.status !== "checking" ? "" : open.has(x.domain) ? "open" : "waiting";
-    return `<span class="cell ${cls}" title="${esc(x?.domain||'')}" style="${x && x.status!=='checking' ? `background:${STATUS[x.status]?.color}` : ''}"></span>`;
-  }).join("");
+    const cls = "cell " + (!x || x.status !== "checking" ? "" : open.has(x.domain) ? "open" : "waiting");
+    const bg = x && x.status !== "checking" ? STATUS[x.status]?.color || "" : "";
+    if (el.className !== cls) el.className = cls;
+    if (el.style.background !== bg) el.style.background = bg;
+    if (el.title !== (x?.domain || "")) el.title = x?.domain || "";
+  });
   $("inflight").innerHTML = S.inflight.length ? `<b>Sedang dibuka sekarang (${S.inflight.length} dari maksimal ${S.concurrency} sekaligus)</b>
     <ul>${S.inflight.map(([d,t]) => `<li><span>${esc(d)}</span><span data-since="${t}"></span></li>`).join("")}</ul>` : "";
   renderBatchTimes();
@@ -333,14 +345,22 @@ function tickNext(){
 function rowHTML(r){
   const st = STATUS[r.status] || STATUS.pending;
   const shot = r.screenshot ? `/${r.screenshot}?v=${Math.floor(r.last_checked||0)}` : "";
-  return `<article class="row" data-d="${esc(r.domain)}">
+  const sig = [r.status, r.last_checked, r.score, r.komdigi, r.manual, r.screenshot, r.kind, r.kind_manual].join("|");
+  const kind = r.kind_manual || r.kind, removed = r.status === "removed";
+  return `<article class="row" data-d="${esc(r.domain)}" data-sig="${esc(r.domain + "|" + sig)}">
     ${shot ? `<button class="thumb" style="background-image:url('${esc(shot)}')" data-img="${esc(shot)}" data-url="${esc(r.final_url||r.url)}" aria-label="Perbesar screenshot ${esc(r.domain)}"></button>`
            : `<div class="thumb none">${r.status==="pending" ? "Belum dicek" : "Tidak ada screenshot"}</div>`}
     <div class="info">
       <a class="domain" href="${esc(r.final_url||r.url)}" target="_blank" rel="noreferrer noopener">${esc(r.domain)}</a>
       <p class="title">${esc(r.title) || `<span class="meta">${esc(r.error) || "Tanpa judul"}</span>`}</p>
+      ${kind ? `<div class="kind kind-${kind}"><b>${KIND[kind]}</b>${r.kind_manual ? " (ditandai panitia)" : ""}${r.signals ? `: ${esc(r.signals)}` : ""}</div>` : ""}
       <div class="kw">${r.keywords ? `Kata kunci: ${esc(r.keywords)}` : ""}</div>
-      ${(r.status === "offline" || r.manual) && !r.komdigi ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
+      ${r.status === "online" && !removed ? `<div class="confirm" role="group" aria-label="Jenis situs ${esc(r.domain)}">
+        <span>Penilaian panitia:</span>
+        <button data-kind="judi" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='judi'}">Ini situs judi</button>
+        <button data-kind="artikel" data-d="${esc(r.domain)}" aria-pressed="${r.kind_manual==='artikel'}">Bukan situs judi</button>
+      </div>` : ""}
+      ${(r.status === "offline" || (r.manual && !removed)) && !r.komdigi ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
         <span>Sudah cek sendiri? Tandai:</span>
         ${[["online","Masih online"],["blocked","Sudah diblokir"],["offline","Offline"]].map(([v,l]) =>
           `<button data-confirm="${v}" data-d="${esc(r.domain)}" aria-pressed="${r.manual===v}">${l}</button>`).join("")}
@@ -353,7 +373,8 @@ function rowHTML(r){
       <span class="score">${r.score}<small> skor</small></span>
       <span class="meta" ${r.last_checked ? `data-ago="${r.last_checked}"` : ""}>Dicek ${ago(r.last_checked)}</span>
       <span class="meta">Sumber: ${esc(r.source)}</span>
-      <button class="recheck" data-check="${esc(r.domain)}">Cek ulang</button>
+      <button class="recheck" data-check="${esc(r.domain)}">${removed ? "Kembalikan" : "Cek ulang"}</button>
+      ${removed ? "" : `<button class="recheck remove" data-remove="${esc(r.domain)}">Hapus</button>`}
     </div>
   </article>`;
 }
@@ -363,8 +384,19 @@ async function loadSites(append=false){
   const p = new URLSearchParams({status:view.status, q:view.q, min_score:view.min, batch:view.batch, page:view.page});
   const d = await api(`/api/sites?${p}`);
   const html = d.rows.map(rowHTML).join("");
-  $("list").innerHTML = append ? $("list").innerHTML + html
-    : html || `<div class="empty">${view.batch ? "Tidak ada link yang cocok di batch ini." : "Belum ada link dengan status ini. Tekan “Ambil 50 link sekarang” untuk mengisi."}</div>`;
+  if (append) $("list").insertAdjacentHTML("beforeend", html);
+  else if (!html) $("list").innerHTML = `<div class="empty">${view.batch ? "Tidak ada link yang cocok di batch ini."
+      : "Belum ada link dengan status ini. Tekan tombol ambil link untuk mengisi."}</div>`;
+  else {  // ganti hanya baris yang berubah, agar gambar dan teks lain tidak berkedip
+    const tpl = document.createElement("template"); tpl.innerHTML = html;
+    const list = $("list"), fresh = [...tpl.content.children];
+    if (list.querySelector(".empty")) list.innerHTML = "";
+    const keep = new Map([...list.children].map(el => [el.dataset.sig, el]));  // baris lama yang isinya sama dipakai ulang
+    fresh.map(row => keep.get(row.dataset.sig) || row).forEach((node, i) => {
+      if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null);
+    });
+    while (list.children.length > fresh.length) list.lastElementChild.remove();
+  }
   $("count").textContent = `${d.total.toLocaleString("id-ID")} link`;
   $("more").hidden = view.page * 60 >= d.total;
   $("chip").style.display = view.batch ? "inline-flex" : "none";
@@ -426,6 +458,19 @@ $("list").addEventListener("click", async e => {
     try { const r = await api(`/api/confirm/${encodeURIComponent(k.dataset.d)}`, {method:"POST", body:new URLSearchParams({status:k.dataset.confirm})});
           k.closest(".row").outerHTML = rowHTML(r); toast(`${r.domain} ditandai ${STATUS[r.status].label.toLowerCase()}.`); refresh(); }
     catch(err){ k.disabled = false; toast(err.message); }
+    return; }
+  const del = e.target.closest("[data-remove]");
+  if (del) { del.disabled = true;
+    try { await api(`/api/confirm/${encodeURIComponent(del.dataset.remove)}`, {method:"POST", body:new URLSearchParams({status:"removed"})});
+          del.closest(".row").remove(); toast(`${del.dataset.remove} dihapus. Bisa dikembalikan dari tab Dihapus.`); refresh(); }
+    catch(err){ del.disabled = false; toast(err.message); }
+    return; }
+  const kd = e.target.closest("[data-kind]");
+  if (kd) { kd.disabled = true;
+    const val = kd.getAttribute("aria-pressed") === "true" ? "auto" : kd.dataset.kind;  // tekan lagi = batalkan
+    try { const r = await api(`/api/kind/${encodeURIComponent(kd.dataset.d)}`, {method:"POST", body:new URLSearchParams({kind:val})});
+          kd.closest(".row").outerHTML = rowHTML(r); toast(`${r.domain}: ${val === "auto" ? "kembali ke penilaian otomatis" : KIND[val].toLowerCase()}.`); refresh(); }
+    catch(err){ kd.disabled = false; toast(err.message); }
     return; }
   const c = e.target.closest("[data-check]");
   if (c) { c.disabled=true; c.textContent="Mengecek…";
