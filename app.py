@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS sent (host TEXT PRIMARY KEY, url TEXT, at REAL);""")
 cols = [r[1] for r in db.execute("PRAGMA table_info(sites)")]  # migrasi DB yang sudah ada
 if "manual" not in cols:
     db.executescript("ALTER TABLE sites ADD COLUMN manual TEXT; ALTER TABLE sites ADD COLUMN manual_at REAL;")
+if "region" not in cols:
+    db.executescript("ALTER TABLE sites ADD COLUMN region TEXT; ALTER TABLE sites ADD COLUMN indo_hint INTEGER DEFAULT 0;")
+    db.executemany("UPDATE sites SET indo_hint=1 WHERE domain=?",  # tandai antrean lama yang domainnya berpola Indonesia
+                   [(d,) for (d,) in db.execute("SELECT domain FROM sites WHERE status='pending'") if js.INDO_DOMAIN_RE.search(d)])
 if "kind" not in cols:
     db.executescript("ALTER TABLE sites ADD COLUMN kind TEXT; ALTER TABLE sites ADD COLUMN signals TEXT;"
                      "ALTER TABLE sites ADD COLUMN kind_manual TEXT;"
@@ -159,8 +163,9 @@ def add_urls(urls, source):
     for d, u in found.items():
         if d not in listed and room <= 0:
             continue
-        if db.execute("INSERT OR IGNORE INTO sites(domain,url,source,first_seen,status,komdigi) VALUES(?,?,?,?,?,?)",
-                      (d, u, source, now, "blocked" if d in listed else "pending", int(d in listed))).rowcount \
+        if db.execute("INSERT OR IGNORE INTO sites(domain,url,source,first_seen,status,komdigi,indo_hint) VALUES(?,?,?,?,?,?,?)",
+                      (d, u, source, now, "blocked" if d in listed else "pending", int(d in listed),
+                       int(bool(js.INDO_DOMAIN_RE.search(d))))).rowcount \
                 and d not in listed:
             new += 1; room -= 1
     db.commit()
@@ -220,11 +225,11 @@ async def _check_one(browser, domain, sem):
         status = manual
     now = time.time()
     db.execute("""UPDATE sites SET status=?, http_status=?, final_url=?, title=?, score=?, keywords=?, error=?,
-                  kind=COALESCE(NULLIF(?,''), kind), signals=COALESCE(NULLIF(?,''), signals),
+                  kind=COALESCE(NULLIF(?,''), kind), signals=COALESCE(NULLIF(?,''), signals), region=COALESCE(NULLIF(?,''), region),
                   screenshot=COALESCE(NULLIF(?,''), screenshot), last_checked=?,
                   last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
                (status, str(r["status"]), r["final_url"], r["title"], r["judi_score"], r["keywords"], r["error"],
-                r["kind"], r["signals"],
+                r["kind"], r["signals"], r["region"],
                 r["screenshot"], now, status, now, domain))
     db.commit()
     changed()
@@ -239,7 +244,8 @@ async def run_batch(trigger):
         if trigger == "auto":
             await discover_step()  # tetap ambil link segar tiap putaran otomatis
         domains = [r[0] for r in db.execute(
-            f"SELECT domain FROM sites WHERE status='pending' AND komdigi=0 ORDER BY {PRIORITY}, first_seen DESC LIMIT ?",
+            f"SELECT domain FROM sites WHERE status='pending' AND komdigi=0 "  # Indonesia dulu, global tetap diproses sesudahnya
+            f"ORDER BY source='manual' DESC, indo_hint DESC, {PRIORITY}, first_seen DESC LIMIT ?",
             (BATCH_SIZE,))]
         if not domains:
             note("Antrean kosong, tidak ada link baru untuk dicek."); return
@@ -304,7 +310,7 @@ def auth(c: HTTPBasicCredentials = Depends(HTTPBasic())):
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
 COLS = ("domain,url,source,status,komdigi,final_url,title,score,keywords,screenshot,error,first_seen,last_checked,"
-        "batch_id,manual,manual_at,kind,signals,kind_manual")
+        "batch_id,manual,manual_at,kind,signals,kind_manual,region")
 
 
 @app.get("/")
@@ -317,6 +323,7 @@ def api_state():
     counts = dict(db.execute("SELECT status, COUNT(*) FROM sites GROUP BY status").fetchall())
     counts["pending"] = queue_size()
     counts["valid"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID}").fetchone()[0]
+    counts["valid_indo"] = db.execute(f"SELECT COUNT(*) FROM sites WHERE {VALID} AND region='indo'").fetchone()[0]
     bid = state["batch"] or (db.execute("SELECT MAX(id) FROM batches").fetchone()[0])
     cells = [dict(r) for r in db.execute("SELECT domain, status FROM sites WHERE batch_id=? ORDER BY domain", (bid,))] if bid else []
     batches = [dict(r) | {"online": db.execute("SELECT COUNT(*) FROM sites WHERE batch_id=? AND status='online'",
@@ -349,7 +356,8 @@ async def api_stream():
 
 
 @app.get("/api/sites")
-def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1, kind: str = ""):
+def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: int = 0, page: int = 1, kind: str = "",
+              region: str = ""):
     where, args = ["score >= ?", "domain LIKE ?"], [min_score, f"%{q}%"]
     if status == "valid":
         where.append(VALID)
@@ -359,6 +367,8 @@ def api_sites(status: str = "online", q: str = "", batch: int = 0, min_score: in
         where.append("status = ?"); args.append(status)
     if kind:
         where.append(f"{KIND} = ?"); args.append(kind)
+    if region:
+        where.append("region = ?"); args.append(region)
     if batch:
         where.append("batch_id = ?"); args.append(batch)
     w = " AND ".join(where)
@@ -440,7 +450,7 @@ assert not any(map(entry_ok, ["https://1.2.3.4/", "https://x.com:8080/", "https:
 def valid_entries():
     out = {}  # domain -> link; satu entri per domain (www.x.com = x.com), agar tidak dihitung duplikat
     # terbaru dulu: duplikat dimenangkan yang lebih dulu submit, jadi temuan segar paling berharga
-    for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY first_seen DESC"):
+    for url, final in db.execute(f"SELECT url, final_url FROM sites WHERE {VALID} ORDER BY region='indo' DESC, first_seen DESC"):
         f = urlparse(final or "")
         # link temuan apa adanya (isi judi bisa di path tertentu), lalu domain tujuan pengalihan yang juga perlu diblokir
         for u in (url, f"{f.scheme}://{f.hostname}/" if f.hostname else ""):

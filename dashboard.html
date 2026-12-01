@@ -43,6 +43,7 @@ h1{font-size:2rem;line-height:1;font-weight:800;letter-spacing:-.02em;margin:0}
 .tag.manual{background:var(--ink)}
 .kind{font-size:.86rem;margin:0 0 4px;color:var(--muted)}
 .kind b{color:var(--ink)}
+.region{display:inline-block;margin-right:6px;padding:0 6px;border:1px solid var(--line);border-radius:99px;font-size:.78rem;color:var(--ink)}
 .kind-judi b{color:var(--online)}
 .recheck.remove{color:var(--online);border-color:transparent}
 .recheck.remove:hover{border-color:var(--online)}
@@ -211,6 +212,11 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
           <option value="30">Skor 30 ke atas</option>
           <option value="50">Skor 50 ke atas</option>
         </select>
+        <select id="region" aria-label="Wilayah sasaran">
+          <option value="">Semua wilayah</option>
+          <option value="indo">Indonesia</option>
+          <option value="global">Global</option>
+        </select>
         <span class="filter-chip" id="chip"><span id="chip-text"></span><button id="chip-x" aria-label="Hapus filter batch">×</button></span>
         <span class="count" id="count"></span>
       </div>
@@ -258,7 +264,7 @@ const ago = (t, now = nowS()) => {
 const clock = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit"});
 const clockS = t => new Date(t*1000).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
 let lastUpdate = 0;
-const view = {status:"valid", q:"", min:0, batch:0, page:1};
+const view = {status:"valid", q:"", min:0, batch:0, page:1, region:""};
 let S = null;
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3200); }
@@ -274,7 +280,8 @@ function renderState(){
   const total = [...order, "checking"].reduce((a,k)=>a+(c[k]||0),0) || 1;
   $("bar").innerHTML = [...order, "checking"].map(k => `<span style="width:${(c[k]||0)/total*100}%;background:${STATUS[k].color}"></span>`).join("");
   $("legend").innerHTML = ["valid", ...order, "removed"].map(k => `<button aria-pressed="${view.status===k}" data-s="${k}">
-      <i class="dot" style="background:${STATUS[k].color}"></i><b>${(c[k]||0).toLocaleString("id-ID")}</b>${STATUS[k].label}</button>`).join("")
+      <i class="dot" style="background:${STATUS[k].color}"></i><b>${(c[k]||0).toLocaleString("id-ID")}</b>${STATUS[k].label}${
+      k === "valid" ? ` (${(c.valid_indo||0).toLocaleString("id-ID")} Indonesia)` : ""}</button>`).join("")
     + `<button aria-pressed="${view.status==='all'}" data-s="all"><b>${["online","blocked","offline"].reduce((a,k)=>a+(c[k]||0),0).toLocaleString("id-ID")}</b>Semua yang sudah dicek</button>`;
   $("sub").textContent = S.komdigi_updated
     ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}.`
@@ -345,7 +352,7 @@ function tickNext(){
 function rowHTML(r){
   const st = STATUS[r.status] || STATUS.pending;
   const shot = r.screenshot ? `/${r.screenshot}?v=${Math.floor(r.last_checked||0)}` : "";
-  const sig = [r.status, r.last_checked, r.score, r.komdigi, r.manual, r.screenshot, r.kind, r.kind_manual].join("|");
+  const sig = [r.status, r.last_checked, r.score, r.komdigi, r.manual, r.screenshot, r.kind, r.kind_manual, r.region].join("|");
   const kind = r.kind_manual || r.kind, removed = r.status === "removed";
   return `<article class="row" data-d="${esc(r.domain)}" data-sig="${esc(r.domain + "|" + sig)}">
     ${shot ? `<button class="thumb" style="background-image:url('${esc(shot)}')" data-img="${esc(shot)}" data-url="${esc(r.final_url||r.url)}" aria-label="Perbesar screenshot ${esc(r.domain)}"></button>`
@@ -353,7 +360,7 @@ function rowHTML(r){
     <div class="info">
       <a class="domain" href="${esc(r.final_url||r.url)}" target="_blank" rel="noreferrer noopener">${esc(r.domain)}</a>
       <p class="title">${esc(r.title) || `<span class="meta">${esc(r.error) || "Tanpa judul"}</span>`}</p>
-      ${kind ? `<div class="kind kind-${kind}"><b>${KIND[kind]}</b>${r.kind_manual ? " (ditandai panitia)" : ""}${r.signals ? `: ${esc(r.signals)}` : ""}</div>` : ""}
+      ${kind ? `<div class="kind kind-${kind}">${r.region ? `<span class="region">${r.region === "indo" ? "Indonesia" : "Global"}</span>` : ""}<b>${KIND[kind]}</b>${r.kind_manual ? " (ditandai panitia)" : ""}${r.signals ? `: ${esc(r.signals)}` : ""}</div>` : ""}
       <div class="kw">${r.keywords ? `Kata kunci: ${esc(r.keywords)}` : ""}</div>
       ${r.status === "online" && !removed ? `<div class="confirm" role="group" aria-label="Jenis situs ${esc(r.domain)}">
         <span>Label otomatis salah? Ubah ke:</span>
@@ -381,7 +388,7 @@ function rowHTML(r){
 
 async function loadSites(append=false){
   if (!append) view.page = 1;
-  const p = new URLSearchParams({status:view.status, q:view.q, min_score:view.min, batch:view.batch, page:view.page});
+  const p = new URLSearchParams({status:view.status, q:view.q, min_score:view.min, batch:view.batch, page:view.page, region:view.region});
   const d = await api(`/api/sites?${p}`);
   const html = d.rows.map(rowHTML).join("");
   if (append) $("list").insertAdjacentHTML("beforeend", html);
@@ -435,6 +442,7 @@ $("history").addEventListener("click", e => { const b=e.target.closest("button")
 $("chip-x").onclick = () => { view.batch=0; renderState(); loadSites(); };
 let qt; $("q").addEventListener("input", e => { clearTimeout(qt); qt=setTimeout(()=>{ view.q=e.target.value.trim(); loadSites(); }, 250); });
 $("min").onchange = e => { view.min=+e.target.value; loadSites(); };
+$("region").onchange = e => { view.region=e.target.value; loadSites(); };
 $("more").onclick = () => { view.page++; loadSites(true); };
 
 $("request").onclick = async () => {

@@ -35,6 +35,25 @@ BING_SKIP = re.compile(r"(google|apkpure|youtube|facebook|instagram|tiktok|wikip
                        r"detik|kompas|tribunnews|liputan6|cnnindonesia|bing|microsoft|komdigi|kominfo)\.", re.I)
 JUDOL_RE = re.compile(r"gacor|slot|togel|maxwin|judi|toto|sbobet|zeus|olympus|mahjong|scatter|bandar|taruhan|parlay|"
                       r"hoki|cuan|jitu|qq|pulsa|dana|ovo|gopay|rtp|4d", re.I)  # pola khas judol Indonesia
+# pola khas judol Indonesia di nama domain (bukan istilah generik seperti slot/casino yang dipakai situs global)
+INDO_DOMAIN_RE = re.compile(r"gacor|togel|toto|maxwin|judi|bandar|taruhan|hoki|cuan|jitu|pulsa|dana|gopay|qris|"
+                            r"rtp|4d|slot88|\.id$|indo|jakarta|bali|jawa|sumatra|garuda|naga|raja|ratu", re.I)  # bukan zeus/olympus: dipakai global
+# tanda situs menyasar Indonesia di isi halaman: Rupiah, bank/e-wallet lokal, dan istilah promosi berbahasa Indonesia
+INDO_TEXT_RE = re.compile(r"\brp\.? ?\d|\bidr\b|qris|\bdana\b|\bovo\b|gopay|linkaja|\bbca\b|\bbri\b|\bbni\b|mandiri|"
+                          r"telkomsel|\bpulsa\b|gacor|togel|maxwin|terpercaya|hari ini|daftar sekarang|situs resmi|"
+                          r"terbaik|terbaru|gampang menang|link alternatif|bonus new member|indonesia")
+
+
+INDO_WORDS = {"yang", "dan", "untuk", "dengan", "dari", "ini", "anda", "kami", "dalam", "bisa", "akan", "tidak", "atau", "juga"}
+
+
+def region(text, domain=""):
+    t = text.lower()
+    hits = set(INDO_TEXT_RE.findall(t))
+    words = INDO_WORDS & set(re.findall(r"[a-z]+", t))  # bahasa Indonesia, untuk halaman berbentuk tulisan
+    return "indo" if len(hits) >= 3 or len(words) >= 6 or domain.endswith(".id") else "global"
+
+
 HAGEZI_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt"
 CRTSH_WORDS = ["gacor", "maxwin", "togel", "slot88", "slotgacor", "judionline", "toto4d", "sbobet"]
 MIN_SCORE = 15  # ambang skor untuk masuk daftar pengajuan Komdigi
@@ -166,7 +185,7 @@ async def launch(pw, **kw):
 async def check(browser, url, shots, sem):
     async with sem:
         row = {"url": url, "domain": urlparse(url).hostname, "online": False, "blocked": False, "status": "", "final_url": "",
-               "title": "", "judi_score": 0, "keywords": "", "kind": "", "signals": "", "screenshot": "", "error": ""}
+               "title": "", "judi_score": 0, "keywords": "", "kind": "", "signals": "", "region": "", "screenshot": "", "error": ""}
         ctx = await browser.new_context(viewport={"width": 1280, "height": 800}, ignore_https_errors=True,
                                         locale="id-ID", timezone_id="Asia/Jakarta",
                                         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -201,6 +220,7 @@ async def check(browser, url, shots, sem):
             hits, row["judi_score"] = score(text)
             row["keywords"] = ", ".join(hits)
             row["kind"], row["signals"] = classify(text, await page.evaluate(PAGE_FEATURES_JS), row["domain"] or "")
+            row["region"] = region(text, row["domain"] or "")
             if cf:  # masih tertahan tantangan interaktif (centang "saya manusia"): situsnya hidup, isinya perlu dilihat manusia
                 row["online"], row["kind"] = True, "meragukan"
                 row["signals"] = "tertahan verifikasi Cloudflare, buka manual untuk menilai isinya"
@@ -293,4 +313,7 @@ if __name__ == "__main__":
     assert classify("Menjauh dari judi online: bahaya kecanduan. Recent Posts. Baca juga", nf | {"articles": 3})[0] == "artikel"
     assert classify("zorototo APK download slot togel resmi", nf, "zorototo11.com")[0] == "meragukan"
     assert classify("Default Web Site Page", nf, "zorototo434jpx.site")[0] == "bukan"
+    assert region("Slot gacor deposit QRIS DANA min Rp 10.000") == "indo" and region("Welcome bonus 200 free spins EUR") == "global"
+    assert region("Judi online yang populer dan mudah untuk pemula, dengan fitur dari kami, anda bisa main") == "indo"
+    assert region("Casino Zeus online: sports betting and online casino with welcome bonus") == "global"
     asyncio.run(main())
