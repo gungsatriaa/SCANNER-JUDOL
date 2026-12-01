@@ -314,6 +314,9 @@ async def recheck_loop():
 async def lifespan(_):
     db.execute("UPDATE sites SET status='pending' WHERE status='checking'")  # batch terputus saat restart
     db.execute("UPDATE batches SET finished=started WHERE finished IS NULL"); db.commit()
+    # situs yang dulu dicap diblokir karena tulisan "anti internet positif" dicek ulang dengan detektor yang sudah diperbaiki
+    recheck_queue.extend(d for (d,) in db.execute(
+        "SELECT domain FROM sites WHERE status='blocked' AND komdigi=0 AND manual IS NULL AND last_checked IS NOT NULL"))
     if KOMDIGI_DB.exists():
         state["komdigi_updated"] = KOMDIGI_DB.stat().st_mtime
     async with async_playwright() as p:

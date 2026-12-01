@@ -116,6 +116,11 @@ def classify(text, f, domain=""):
     return kind, "; ".join(signs)
 
 
+def is_block_page(text):
+    # halaman blokir ISP itu pendek; situs judi lengkap sering menulis "anti internet positif" dan jangan dikira diblokir
+    return len(text) < 2500 and any(m in text.lower() for m in BLOCK_MARKERS)
+
+
 def score(text):
     t = text.lower()
     hits = [k for k in KEYWORDS if k in t]
@@ -217,7 +222,7 @@ async def check(browser, url, shots, sem):
             row["final_url"] = page.url
             row["title"] = (await page.title())[:200]
             text = row["title"] + " " + await page.inner_text("body")
-            row["blocked"] = any(m in text.lower() for m in BLOCK_MARKERS)  # halaman blokir ISP/Komdigi
+            row["blocked"] = is_block_page(text)
             row["online"] = row["online"] and not row["blocked"]
             hits, row["judi_score"] = score(text)
             row["keywords"] = ", ".join(hits)
@@ -315,6 +320,8 @@ if __name__ == "__main__":
     assert classify("Menjauh dari judi online: bahaya kecanduan. Recent Posts. Baca juga", nf | {"articles": 3})[0] == "artikel"
     assert classify("zorototo APK download slot togel resmi", nf, "zorototo11.com")[0] == "meragukan"
     assert classify("Default Web Site Page", nf, "zorototo434jpx.site")[0] == "bukan"
+    assert is_block_page("Maaf, konten terlarang ini tidak dapat kami tampilkan. trustpositif.kominfo.go.id")
+    assert not is_block_page("MEME4D situs judi online anti internet positif. " + "slot gacor deposit qris " * 200)
     assert region("Slot gacor deposit QRIS DANA min Rp 10.000") == "indo" and region("Welcome bonus 200 free spins EUR") == "global"
     assert region("Judi online yang populer dan mudah untuk pemula, dengan fitur dari kami, anda bisa main") == "indo"
     assert region("Casino Zeus online: sports betting and online casino with welcome bonus") == "global"

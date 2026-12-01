@@ -369,7 +369,7 @@ function rowHTML(r){
       </div>` : ""}
       ${(r.status === "offline" || r.status === "blocked" || (r.manual && !removed)) ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
         <span>Sudah cek sendiri? Tandai:</span>
-        ${[["online","Masih online"],["blocked","Sudah diblokir"],["offline","Offline"]].map(([v,l]) =>
+        ${[["online", r.status === "blocked" ? "Buka blokir (masih bisa diakses)" : "Masih online"],["blocked","Sudah diblokir"],["offline","Offline"]].map(([v,l]) =>
           `<button data-confirm="${v}" data-d="${esc(r.domain)}" aria-pressed="${r.manual===v}">${l}</button>`).join("")}
       </div>` : ""}
     </div>
