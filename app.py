@@ -42,7 +42,11 @@ CREATE TABLE IF NOT EXISTS sites (domain TEXT PRIMARY KEY, url TEXT, source TEXT
 CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, trigger TEXT, started REAL, finished REAL, total INTEGER);
 CREATE INDEX IF NOT EXISTS sites_status ON sites(status, komdigi);
 CREATE INDEX IF NOT EXISTS sites_batch ON sites(batch_id);""")
+if "manual" not in [r[1] for r in db.execute("PRAGMA table_info(sites)")]:  # migrasi DB yang sudah ada
+    db.executescript("ALTER TABLE sites ADD COLUMN manual TEXT; ALTER TABLE sites ADD COLUMN manual_at REAL;")
 db.commit()
+# link valid = masih online, belum di trustpositif, dan skor cukup atau sudah dikonfirmasi manual oleh panitia
+VALID = f"status='online' AND komdigi=0 AND (score>={js.MIN_SCORE} OR manual='online')"
 
 log, state = [], {"next_auto": 0, "batch": None, "komdigi_updated": None, "cursor": 0}
 batch_lock = asyncio.Lock()
@@ -148,8 +152,10 @@ def queue_size():
 async def check_one(browser, domain, sem):
     url = db.execute("SELECT url FROM sites WHERE domain=?", (domain,)).fetchone()[0]
     r = await js.check(browser, url, DATA / "screenshots", sem)
-    komdigi = db.execute("SELECT komdigi FROM sites WHERE domain=?", (domain,)).fetchone()[0]
+    komdigi, manual = db.execute("SELECT komdigi, manual FROM sites WHERE domain=?", (domain,)).fetchone()
     status = "blocked" if komdigi or r["blocked"] else "online" if r["online"] else "offline"
+    if manual and not komdigi:  # keputusan panitia menang atas cek otomatis, kecuali sudah resmi diblokir
+        status = manual
     now = time.time()
     db.execute("""UPDATE sites SET status=?, http_status=?, final_url=?, title=?, score=?, keywords=?, error=?,
                   screenshot=COALESCE(NULLIF(?,''), screenshot), last_checked=?,
@@ -231,7 +237,8 @@ def auth(c: HTTPBasicCredentials = Depends(HTTPBasic())):
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(auth)], docs_url=None, redoc_url=None)
-COLS = "domain,url,source,status,komdigi,final_url,title,score,keywords,screenshot,error,first_seen,last_checked,batch_id"
+COLS = ("domain,url,source,status,komdigi,final_url,title,score,keywords,screenshot,error,first_seen,last_checked,"
+        "batch_id,manual,manual_at")
 
 
 @app.get("/")
@@ -280,8 +287,35 @@ async def api_request():
 async def api_check(domain: str):
     if not db.execute("SELECT 1 FROM sites WHERE domain=?", (domain,)).fetchone():
         raise HTTPException(404, "Domain tidak ada di database.")
+    db.execute("UPDATE sites SET manual=NULL, manual_at=NULL WHERE domain=?", (domain,))  # cek ulang = kembali otomatis
     await check_one(app.state.browser, domain, asyncio.Semaphore(1))
     return dict(db.execute(f"SELECT {COLS} FROM sites WHERE domain=?", (domain,)).fetchone())
+
+
+@app.post("/api/confirm/{domain}")
+def api_confirm(domain: str, status: str = Form(...)):
+    if status not in ("online", "blocked", "offline"):
+        raise HTTPException(400, "Status harus online, blocked, atau offline.")
+    now = time.time()
+    n = db.execute("""UPDATE sites SET status=?, manual=?, manual_at=?,
+                      last_online=CASE WHEN ?='online' THEN ? ELSE last_online END WHERE domain=?""",
+                   (status, status, now, status, now, domain)).rowcount
+    db.commit()
+    if not n:
+        raise HTTPException(404, "Domain tidak ada di database.")
+    note(f"Konfirmasi manual: {domain} ditandai {status}")
+    return dict(db.execute(f"SELECT {COLS} FROM sites WHERE domain=?", (domain,)).fetchone())
+
+
+@app.get("/links")
+def links_page():
+    return FileResponse(Path(__file__).with_name("links.html"))
+
+
+@app.get("/links.txt")
+def links_txt():
+    rows = db.execute(f"SELECT COALESCE(NULLIF(final_url,''), url) FROM sites WHERE {VALID} ORDER BY score DESC")
+    return Response("\n".join(r[0] for r in rows) + "\n", media_type="text/plain; charset=utf-8")
 
 
 @app.post("/api/add")
@@ -298,10 +332,10 @@ def shot(name: str):
 @app.get("/export.csv")
 def export():
     f = io.StringIO(); w = csv.writer(f)
-    w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber"])
-    for r in db.execute("SELECT * FROM sites WHERE status='online' AND komdigi=0 AND score>=? ORDER BY score DESC",
-                        (js.MIN_SCORE,)):
+    w.writerow(["domain", "url", "judul", "kata_kunci", "skor", "screenshot", "terakhir_online", "sumber", "konfirmasi_manual"])
+    for r in db.execute(f"SELECT * FROM sites WHERE {VALID} ORDER BY score DESC"):
         w.writerow([r["domain"], r["final_url"] or r["url"], r["title"], r["keywords"], r["score"], r["screenshot"],
-                    time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_online"])), r["source"]])
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_online"])), r["source"],
+                    "ya" if r["manual"] == "online" else ""])
     return Response(f.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=judol_{time.strftime('%Y%m%d_%H%M')}.csv"})

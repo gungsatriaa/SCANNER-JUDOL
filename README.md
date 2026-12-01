@@ -84,4 +84,8 @@ Script CLI `judol_scanner.py` masih bisa dipakai terpisah.
 - **Offline**: tidak merespons atau error.
 - **Antre**: belum dicek.
 
-**Unduh daftar untuk Komdigi** berisi situs *Masih online* dengan skor 15 ke atas. Periksa screenshot sebelum mengirim, karena sebagian adalah situs sah yang diretas (pemiliknya korban).
+**Lihat link valid (.txt)** (`/links`) menampilkan semua link valid satu per baris, dengan tombol salin dan unduh. Versi teks mentahnya ada di `/links.txt`.
+
+**Konfirmasi manual**: di situs berstatus *Offline*, panitia bisa menandai hasil cek sendiri: *Masih online*, *Sudah diblokir*, atau *Offline*. Tanda manual tidak ditimpa cek otomatis, kecuali situs itu masuk daftar trustpositif. Tombol **Cek ulang** menghapus tanda manual dan kembali ke hasil otomatis.
+
+**Unduh daftar untuk Komdigi** dan `/links.txt` berisi situs *Masih online* yang belum ada di trustpositif, dengan skor 15 ke atas atau sudah dikonfirmasi online secara manual. Periksa screenshot sebelum mengirim, karena sebagian adalah situs sah yang diretas (pemiliknya korban).

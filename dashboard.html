@@ -28,6 +28,15 @@ h1{font-size:2rem;line-height:1;font-weight:800;letter-spacing:-.02em;margin:0}
 .export{display:inline-flex;align-items:center;gap:8px;background:var(--ink);color:#fff;text-decoration:none;
   padding:10px 16px;border-radius:var(--radius-s);font-weight:600}
 .export:hover{background:#2E3A49}
+.actions{display:flex;gap:10px;flex-wrap:wrap}
+.export.secondary{background:none;color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}
+.export.secondary:hover{background:var(--sheet)}
+.confirm{margin-top:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.84rem}
+.confirm span{color:var(--muted);margin-right:2px}
+.confirm button{padding:3px 10px;border:1px solid var(--line);background:var(--paper);border-radius:99px;cursor:pointer;font-size:.84rem}
+.confirm button:hover{border-color:var(--ink)}
+.confirm button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}
+.tag.manual{background:var(--ink)}
 
 /* overview bar: the bar itself is the status filter */
 .overview{margin:28px 0 32px}
@@ -129,7 +138,10 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
       <h1>Judol Monitor</h1>
       <p class="sub" id="sub">Memuat data…</p>
     </div>
-    <a class="export" href="/export.csv" id="export">Unduh daftar untuk Komdigi</a>
+    <div class="actions">
+      <a class="export secondary" href="/links">Lihat link valid (.txt)</a>
+      <a class="export" href="/export.csv" id="export">Unduh daftar untuk Komdigi</a>
+    </div>
   </header>
 
   <section class="overview" aria-label="Ringkasan status">
@@ -272,10 +284,16 @@ function rowHTML(r){
       <a class="domain" href="${esc(r.final_url||r.url)}" target="_blank" rel="noreferrer noopener">${esc(r.domain)}</a>
       <p class="title">${esc(r.title) || `<span class="meta">${esc(r.error) || "Tanpa judul"}</span>`}</p>
       <div class="kw">${r.keywords ? `Kata kunci: ${esc(r.keywords)}` : ""}</div>
+      ${(r.status === "offline" || r.manual) && !r.komdigi ? `<div class="confirm" role="group" aria-label="Konfirmasi manual ${esc(r.domain)}">
+        <span>Sudah cek sendiri? Tandai:</span>
+        ${[["online","Masih online"],["blocked","Sudah diblokir"],["offline","Offline"]].map(([v,l]) =>
+          `<button data-confirm="${v}" data-d="${esc(r.domain)}" aria-pressed="${r.manual===v}">${l}</button>`).join("")}
+      </div>` : ""}
     </div>
     <div class="side">
       <span class="status" style="color:${st.color}"><i class="dot" style="background:${st.color}"></i>${st.label}</span>
       ${r.komdigi ? `<span class="tag">Ada di daftar Komdigi</span>` : ""}
+      ${r.manual ? `<span class="tag manual">Dikonfirmasi manual</span>` : ""}
       <span class="score">${r.score}<small> skor</small></span>
       <span class="meta">Dicek ${ago(r.last_checked)}</span>
       <span class="meta">Sumber: ${esc(r.source)}</span>
@@ -328,6 +346,12 @@ $("list").addEventListener("click", async e => {
   const t = e.target.closest("[data-img]");
   if (t) { $("viewer-img").src=t.dataset.img; $("viewer-img").alt=`Screenshot ${t.closest(".row").dataset.d}`;
            $("viewer-link").href=t.dataset.url; $("viewer-link").textContent=t.dataset.url; $("viewer").showModal(); return; }
+  const k = e.target.closest("[data-confirm]");
+  if (k) { k.disabled = true;
+    try { const r = await api(`/api/confirm/${encodeURIComponent(k.dataset.d)}`, {method:"POST", body:new URLSearchParams({status:k.dataset.confirm})});
+          k.closest(".row").outerHTML = rowHTML(r); toast(`${r.domain} ditandai ${STATUS[r.status].label.toLowerCase()}.`); refresh(); }
+    catch(err){ k.disabled = false; toast(err.message); }
+    return; }
   const c = e.target.closest("[data-check]");
   if (c) { c.disabled=true; c.textContent="Mengecek…";
     try { const r = await api(`/api/check/${encodeURIComponent(c.dataset.check)}`, {method:"POST"});

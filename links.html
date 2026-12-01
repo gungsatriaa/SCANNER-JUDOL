@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Link valid – Judol Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#EDF0F3;--sheet:#fff;--ink:#1E2733;--muted:#5D6877;--line:#D5DBE2;--online:#C21F32;--blocked:#17795A;--focus:#2F5DA8}
+*{box-sizing:border-box}
+html{font-family:"Public Sans",system-ui,sans-serif;font-size:15px;line-height:1.5;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums}
+body{margin:0}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.wrap{max-width:960px;margin:0 auto;padding:28px 28px 48px}
+a{color:inherit}
+.back{color:var(--muted);text-decoration:none;font-size:.9rem}
+.back:hover{text-decoration:underline}
+h1{font-size:2rem;line-height:1.1;font-weight:800;letter-spacing:-.02em;margin:10px 0 6px}
+p{margin:0;color:var(--muted);max-width:64ch}
+.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:24px 0 12px}
+.copy{padding:11px 20px;border:0;border-radius:3px;background:var(--online);color:#fff;font:inherit;font-weight:700;cursor:pointer}
+.copy:hover{background:#A51628}
+.copy.done{background:var(--blocked)}
+.dl{padding:10px 16px;border:1px solid var(--ink);border-radius:3px;text-decoration:none;font-weight:600}
+.count{margin-left:auto;color:var(--muted)}
+.count b{color:var(--ink);font-size:1.3rem}
+textarea{width:100%;height:calc(100vh - 290px);min-height:320px;padding:14px 16px;border:0;border-radius:8px;background:var(--sheet);
+  font:13.5px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);resize:vertical;white-space:pre;overflow:auto}
+@media (max-width:620px){.wrap{padding:18px 14px 40px}.count{margin-left:0;width:100%}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="/">Kembali ke dashboard</a>
+  <h1>Link valid yang masih online</h1>
+  <p>Situs yang masih bisa dibuka, belum ada di daftar blokir Komdigi, dan skornya 15 ke atas atau sudah dikonfirmasi online oleh panitia. Satu link per baris.</p>
+  <div class="bar">
+    <button class="copy" id="copy">Salin semua link</button>
+    <a class="dl" href="/links.txt" download="link_judol.txt">Unduh .txt</a>
+    <span class="count" id="count">Memuat…</span>
+  </div>
+  <textarea id="txt" readonly aria-label="Daftar link valid" spellcheck="false"></textarea>
+</div>
+<script>
+const txt = document.getElementById("txt"), btn = document.getElementById("copy");
+async function load(){
+  const r = await fetch("/links.txt", {cache:"no-store"});
+  if (!r.ok) { document.getElementById("count").textContent = `Gagal memuat daftar (server menjawab ${r.status}).`; return; }
+  const body = (await r.text()).trim();
+  txt.value = body;
+  const n = body ? body.split("\n").length : 0;
+  document.getElementById("count").innerHTML = `<b>${n.toLocaleString("id-ID")}</b> link`;
+  btn.disabled = !n;
+  if (!n) txt.placeholder = "Belum ada link valid. Jalankan batch dari dashboard dulu.";
+}
+btn.onclick = async () => {
+  try { await navigator.clipboard.writeText(txt.value); }
+  catch { txt.select(); document.execCommand("copy"); }  // cadangan untuk koneksi non-HTTPS
+  btn.textContent = "Tersalin"; btn.classList.add("done");
+  setTimeout(() => { btn.textContent = "Salin semua link"; btn.classList.remove("done"); }, 2000);
+};
+load();
+</script>
+</body>
+</html>
