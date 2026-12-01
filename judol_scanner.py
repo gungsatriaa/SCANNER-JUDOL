@@ -151,19 +151,48 @@ def from_hagezi():
     return ["https://" + d for d in r.text.split() if not d.startswith("#") and JUDOL_RE.search(d)]
 
 
+CF_JS = """() => /just a moment|attention required|tunggu sebentar|sebentar\\.\\.\\.|checking your browser|verify you are human|memverifikasi/i
+  .test(document.title + ' ' + (document.body ? document.body.innerText.slice(0, 600) : ''))
+  || !!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*="challenges.cloudflare.com"]')"""
+
+
+async def launch(pw, **kw):
+    try:  # Chromium penuh (headless mode baru) lebih mirip browser biasa, lebih sering lolos tantangan otomatis Cloudflare
+        return await pw.chromium.launch(channel="chromium", **kw)
+    except Exception:
+        return await pw.chromium.launch(**kw)  # server yang hanya punya headless shell
+
+
 async def check(browser, url, shots, sem):
     async with sem:
         row = {"url": url, "domain": urlparse(url).hostname, "online": False, "blocked": False, "status": "", "final_url": "",
                "title": "", "judi_score": 0, "keywords": "", "kind": "", "signals": "", "screenshot": "", "error": ""}
         ctx = await browser.new_context(viewport={"width": 1280, "height": 800}, ignore_https_errors=True,
+                                        locale="id-ID", timezone_id="Asia/Jakarta",
                                         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                                                    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
         page = await ctx.new_page()
         try:
-            resp = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(3000)  # beri waktu JS/redirect render
+            resp = await page.goto(url, timeout=45000, wait_until="load")  # tunggu gambar, CSS, dan script selesai
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10000)  # lalu tunggu request susulan tenang
+            except Exception:
+                pass  # situs dengan polling/live chat tidak pernah benar-benar idle
+            await page.wait_for_timeout(3000)  # animasi dan redirect JS
+            cf = await page.evaluate(CF_JS)
+            for _ in range(10):  # tantangan otomatis Cloudflare biasanya selesai sendiri dalam 5-15 detik
+                if not cf:
+                    break
+                await page.wait_for_timeout(2000)
+                cf = await page.evaluate(CF_JS)
+            if not cf and page.url != url:
+                try:
+                    await page.wait_for_load_state("load", timeout=15000)  # halaman asli setelah lolos tantangan
+                except Exception:
+                    pass
             row["status"] = resp.status if resp else ""
-            row["online"] = bool(resp and resp.status < 400)
+            # lolos tantangan Cloudflare = situs online walau respons pertamanya 403/503
+            row["online"] = bool(resp and (resp.status < 400 or (resp.status in (403, 503) and not cf)))
             row["final_url"] = page.url
             row["title"] = (await page.title())[:200]
             text = row["title"] + " " + await page.inner_text("body")
@@ -172,6 +201,9 @@ async def check(browser, url, shots, sem):
             hits, row["judi_score"] = score(text)
             row["keywords"] = ", ".join(hits)
             row["kind"], row["signals"] = classify(text, await page.evaluate(PAGE_FEATURES_JS), row["domain"] or "")
+            if cf:  # masih tertahan tantangan interaktif (centang "saya manusia"): situsnya hidup, isinya perlu dilihat manusia
+                row["online"], row["kind"] = True, "meragukan"
+                row["signals"] = "tertahan verifikasi Cloudflare, buka manual untuk menilai isinya"
             fn = shots / (re.sub(r"[^\w.-]", "_", row["domain"] or "x") + ".jpg")
             await page.screenshot(path=str(fn), type="jpeg", quality=60)  # jpeg ~5x lebih kecil dari png
             row["screenshot"] = f"screenshots/{fn.name}"
@@ -240,7 +272,7 @@ async def main():
     with open(out / "results.csv", "w", newline="") as f:
         w = None
         async with async_playwright() as p:
-            browser = await p.chromium.launch()
+            browser = await launch(p)
             sem = asyncio.Semaphore(a.concurrency)
             for i, t in enumerate(asyncio.as_completed([check(browser, u, out / "screenshots", sem) for u in urls]), 1):
                 row = await t; rows.append(row)

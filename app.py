@@ -290,7 +290,7 @@ async def lifespan(_):
     if KOMDIGI_DB.exists():
         state["komdigi_updated"] = KOMDIGI_DB.stat().st_mtime
     async with async_playwright() as p:
-        app.state.browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
+        app.state.browser = await js.launch(p, args=["--disable-dev-shm-usage"])
         tasks = [asyncio.create_task(f) for f in (auto_loop(), recheck_loop(), daily_loop())]
         yield
         for t in tasks:
