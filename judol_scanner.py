@@ -24,13 +24,20 @@ QUERIES = ['page.title:"judi online"', 'page.title:"slot gacor"', 'page.title:"s
            'page.title:maxwin', 'page.title:"situs slot"', 'page.title:"link alternatif"', 'page.title:"bandar togel"',
            'page.title:"slot88"', 'page.title:"rtp slot"', 'page.title:"bonus new member"', 'page.title:sbobet',
            'page.title:"agen slot"', 'page.title:"slot deposit"', 'page.title:"toto macau"', 'page.title:"live casino"',
+           'page.title:"situs toto"', 'page.title:"slot thailand"', 'page.title:"mahjong ways"', 'page.title:"scatter hitam"',
+           'page.title:"slot dana"', 'page.title:"slot qris"', 'page.title:"judi bola"', 'page.title:parlay',
+           'page.title:"situs gacor"', 'page.title:"togel online"', 'page.title:"bandar slot"', 'page.title:"link slot"',
+           'page.title:"slot pulsa"', 'page.title:"rtp live"', 'page.title:"daftar slot"', 'page.title:"slot resmi"',
            # situs pemerintah/kampus/sekolah yang diretas & disisipi judol
            *[f'page.domain:{t} AND page.title:(slot OR gacor OR togel OR maxwin OR toto)'
              for t in ("go.id", "ac.id", "sch.id", "desa.id", "or.id")]]
 BING_QUERIES = ["situs slot gacor", "slot gacor maxwin hari ini", "link alternatif slot88", "bandar togel online terpercaya",
                 "situs toto 4d", "slot deposit dana 5000", "rtp slot live hari ini", "situs judi bola parlay",
                 "bonus new member 100 slot", "slot thailand gacor", "mahjong ways 2 gacor", "situs slot qris",
-                "slot pragmatic play gacor", "situs slot resmi terpercaya", "agen judi online", "togel macau hari ini", "link daftar sbobet"]
+                "slot pragmatic play gacor", "situs slot resmi terpercaya", "agen judi online", "togel macau hari ini", "link daftar sbobet",
+                "situs toto slot", "scatter hitam mahjong", "slot depo 10k", "situs slot luar negeri", "slot server kamboja",
+                "link slot gacor terbaru", "bandar togel hongkong", "situs slot via pulsa tanpa potongan", "login slot88",
+                "daftar akun slot vip", "situs judi bola resmi", "agen sbobet terpercaya", "slot777 gacor", "situs toto 4d resmi"]
 BING_SKIP = re.compile(r"(google|apkpure|youtube|facebook|instagram|tiktok|wikipedia|twitter|x\.com|reddit|linkedin|"
                        r"detik|kompas|tribunnews|liputan6|cnnindonesia|bing|microsoft|komdigi|kominfo)\.", re.I)
 JUDOL_RE = re.compile(r"gacor|slot|togel|maxwin|judi|toto|sbobet|zeus|olympus|mahjong|scatter|bandar|taruhan|parlay|"
@@ -57,7 +64,9 @@ def region(text, domain=""):
 
 
 HAGEZI_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt"
-CRTSH_WORDS = ["gacor", "maxwin", "togel", "slot88", "slotgacor", "judionline", "toto4d", "sbobet"]
+CRTSH_WORDS = ["gacor", "maxwin", "togel", "slot88", "slotgacor", "judionline", "toto4d", "sbobet",
+               "slot777", "situstoto", "bandartogel", "jpslot", "hoki88", "mahjong", "scatter", "zeus88", "rtpslot",
+               "slotdana", "slotqris", "jitu4d", "totomacau", "judibola", "parlay", "slotpulsa", "agenslot"]
 MIN_SCORE = 15  # ambang skor untuk masuk daftar pengajuan Komdigi
 
 BLOCK_MARKERS = ["trustpositif", "internetpositif", "konten terlarang", "internet positif", "aduankonten"]
@@ -151,7 +160,8 @@ def from_urlscan(query, n):
 def from_crtsh(word):
     # Certificate Transparency: semua domain yang pernah dapat sertifikat SSL dengan kata ini
     try:
-        r = requests.get("https://crt.sh/", params={"q": f"%{word}%", "output": "json"}, timeout=120)
+        r = requests.get("https://crt.sh/", params={"q": f"%{word}%", "output": "json"}, timeout=120,
+                         headers={"User-Agent": "curl/8"})  # crt.sh menjawab 404 untuk UA python-requests
         r.raise_for_status()
         names = {n.strip().lstrip("*.").lower() for x in r.json() for n in x["name_value"].split()}
         return ["https://" + n for n in names if word in n and "." in n]
@@ -161,7 +171,7 @@ def from_crtsh(word):
 
 
 def from_bing(query):
-    # hasil pencarian Bing halaman 1: situs yang sedang aktif diiklankan/di-SEO
+    # hasil pencarian Bing halaman 1 (Bing mengabaikan paginasi untuk permintaan non-browser): situs yang sedang di-SEO
     r = requests.get("https://www.bing.com/search", params={"q": query, "setlang": "id", "cc": "ID"}, timeout=30,
                      headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                                             "(KHTML, like Gecko) Chrome/130.0 Safari/537.36", "Accept-Language": "id-ID"})

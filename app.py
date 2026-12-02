@@ -191,7 +191,7 @@ async def discover_step():
         return
     src, arg = JOBS[state["cursor"] % len(JOBS)]
     state["cursor"] += 1
-    fn = {"urlscan": lambda: js.from_urlscan(arg, 100), "bing": lambda: js.from_bing(arg),
+    fn = {"urlscan": lambda: js.from_urlscan(arg, 500), "bing": lambda: js.from_bing(arg),
           "crtsh": lambda: js.from_crtsh(arg)}[src]
     try:
         note(f"{src} “{arg}”: {add_urls(await asyncio.to_thread(fn), src)} link baru")
