@@ -86,6 +86,8 @@ aside{position:sticky;top:20px;display:flex;flex-direction:column;gap:28px}
 .request:hover:not(:disabled){background:#A51628}
 .request:disabled{background:var(--offline);cursor:progress}
 .next{margin-top:10px!important;text-align:center}
+.ghost.wide{width:100%;padding:10px}
+.ghost.on{background:var(--ink);color:#fff}
 .history{list-style:none;margin:12px 0 0;padding:0}
 .history li button{all:unset;box-sizing:border-box;width:100%;display:grid;grid-template-columns:52px 1fr auto;gap:8px;
   padding:7px 6px;border-radius:var(--radius-s);cursor:pointer;font-size:.9rem}
@@ -148,6 +150,14 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
   .thumb{width:100%}
   .side{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;text-align:left}
   .recheck{margin-top:0}
+  h1{font-size:1.6rem}
+  .actions{width:100%}
+  .actions a{flex:1;justify-content:center;text-align:center}
+  .overview{margin:20px 0 24px}
+  .legend{gap:2px 18px}
+  .legend b{font-size:1.25rem}
+  .tools select{flex:1}
+  .confirm button{padding:7px 12px}  /* target sentuh lebih besar */
 }
 </style>
 </head>
@@ -181,6 +191,7 @@ dialog footer button{border:1px solid var(--ink);background:none;padding:6px 14p
           <span><i style="background:var(--online)"></i>online</span><span><i style="background:var(--blocked)"></i>diblokir</span><span><i style="background:var(--offline)"></i>offline</span></div>
         <div class="inflight" id="inflight"></div>
         <button class="request" id="request">Ambil link sekarang</button>
+        <button class="ghost wide" id="stop"></button>
         <p class="next" id="next"></p>
       </section>
 
@@ -287,8 +298,10 @@ function renderState(){
     ? `Daftar blokir Komdigi diperbarui ${ago(S.komdigi_updated, S.now)}.`
     : "Daftar blokir Komdigi sedang diunduh untuk pertama kali.";
 
-  $("paused").style.display = S.discovery_paused ? "block" : "none";
-  $("paused").textContent = `Antrean sudah mencapai batas ${S.queue_max.toLocaleString("id-ID")} link, jadi pencarian link baru dijeda. `
+  $("stop").textContent = S.discovery_stopped ? "Lanjutkan pencarian link baru" : "Hentikan pencarian link baru";
+  $("stop").classList.toggle("on", !!S.discovery_stopped);
+  $("paused").style.display = S.discovery_paused || S.discovery_stopped ? "block" : "none";
+  $("paused").textContent = S.discovery_stopped ? "Pencarian link baru dihentikan. Link yang sudah ada di antrean tetap dicek, link manual tetap diterima. Tekan Lanjutkan pencarian untuk mencari lagi." : `Antrean sudah mencapai batas ${S.queue_max.toLocaleString("id-ID")} link, jadi pencarian link baru dijeda. `
     + `Pencarian lanjut otomatis setelah semua link di antrean selesai dicek. Link yang ditambahkan manual tetap diterima.`;
   const b = S.batches.find(x => x.id === S.batch_id);
   $("batch-title").textContent = S.batch_id ? `Batch #${S.batch_id}` : "Batch";
@@ -445,6 +458,14 @@ $("min").onchange = e => { view.min=+e.target.value; loadSites(); };
 $("region").onchange = e => { view.region=e.target.value; loadSites(); };
 $("more").onclick = () => { view.page++; loadSites(true); };
 
+$("stop").onclick = async () => {
+  $("stop").disabled = true;
+  const r = await fetch("/api/discovery", {method: "POST", body: new URLSearchParams({on: !!S.discovery_stopped})});
+  $("stop").disabled = false;
+  if (!r.ok) return toast("Gagal mengubah status pencarian.");
+  S.discovery_stopped = (await r.json()).stopped; renderState();
+  toast(S.discovery_stopped ? "Pencarian link baru dihentikan." : "Pencarian link baru dilanjutkan.");
+};
 $("request").onclick = async () => {
   $("request").disabled = true;
   try { await api("/api/request", {method:"POST"}); toast("Batch dimulai. Kotak di atas terisi saat tiap link selesai dicek."); }

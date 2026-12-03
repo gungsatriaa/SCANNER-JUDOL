@@ -40,7 +40,19 @@ p{margin:0;color:var(--muted);max-width:68ch}
 .empty{padding:28px;text-align:center;color:var(--muted);background:var(--sheet);border-radius:8px;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:#fff;padding:10px 18px;border-radius:3px;opacity:0;pointer-events:none;transition:opacity .2s}
 .toast.show{opacity:1}
-@media (max-width:620px){.wrap{padding:18px 14px 40px}.summary a{margin-left:0}}
+.mine{display:none;margin-top:14px;padding:14px 16px;background:#FFF4D6;border-radius:8px}
+.mine textarea{width:100%;height:9em;margin-top:8px;font:13px/1.5 ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:3px;padding:8px}
+@media (max-width:620px){
+  .wrap{padding:18px 14px 40px}
+  h1{font-size:1.6rem}
+  .summary{gap:10px 20px}
+  .summary a{margin-left:0;width:100%;text-align:center}
+  .check button{width:100%}
+  .group{grid-template-columns:1fr}
+  .copy{width:100%;padding:14px;font-size:1rem}  /* tombol besar untuk jempol */
+  .undo{justify-self:start;padding:8px 14px}
+  .group ol{padding-left:2em;font-size:12px}
+}
 </style>
 </head>
 <body>
@@ -61,6 +73,8 @@ p{margin:0;color:var(--muted);max-width:68ch}
     <progress id="recheck-bar" max="1" value="0" hidden></progress>
   </div>
 
+  <div class="mine" id="mine"><b>Salin otomatis gagal di perangkat ini.</b> Link di bawah sudah tercatat milikmu: tekan kotak di bawah, pilih semua, lalu salin.
+    <textarea id="mine-text" readonly></textarea></div>
   <div id="unsent"></div>
   <h2>Sudah disalin</h2>
   <p>Kalau ternyata belum jadi dikirim, tekan Batalkan agar kelompoknya kembali ke atas.</p>
@@ -74,9 +88,14 @@ const chunks = (a, n) => Array.from({length: Math.ceil(a.length / n)}, (_, i) =>
 const clock = t => new Date(t * 1000).toLocaleString("id-ID", {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit", second:"2-digit"});
 function toast(m){ const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3000); }
 
-async function copyText(text){
-  try { await navigator.clipboard.writeText(text); }
-  catch { const ta = document.createElement("textarea"); ta.value = text; document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+function copyFallback(text){
+  const ta = document.createElement("textarea"); ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = 0;
+  document.body.append(ta); ta.select(); ta.setSelectionRange(0, text.length);
+  const ok = document.execCommand("copy"); ta.remove(); return ok;
+}
+function showMine(text){  // terakhir: tampilkan teks agar bisa disalin manual (mis. HP di situs http)
+  $("mine").style.display = "block"; $("mine-text").value = text; $("mine-text").focus(); $("mine-text").select();
+  $("mine").scrollIntoView({behavior: "smooth", block: "center"});
 }
 const list = urls => `<ol>${urls.map(u => `<li>${esc(u)}</li>`).join("")}</ol>`;
 
@@ -110,13 +129,21 @@ document.addEventListener("click", async e => {
   const urls = b.closest(".group").dataset.urls, undo = b.classList.contains("undo");
   b.disabled = true;
   // klaim ke server dulu, baru salin: kalau dua anggota menekan bersamaan, tiap link hanya diberikan ke satu orang
-  const r = await fetch("/api/sent", {method: "POST", body: new URLSearchParams({urls, undo})});
-  const claimed = r.ok ? (await r.json()).claimed : [], asked = urls.split("\n").length;
-  if (!r.ok) toast("Gagal menyimpan tanda. Coba lagi.");
+  const req = fetch("/api/sent", {method: "POST", body: new URLSearchParams({urls, undo})})
+    .then(async r => ({ok: r.ok, claimed: r.ok ? (await r.json()).claimed : []}));
+  // HP (terutama iPhone) hanya mengizinkan salin di dalam ketukan: clipboard.write dipanggil sekarang, isinya menyusul dari server
+  let copied = null;
+  if (!undo && window.isSecureContext && window.ClipboardItem && navigator.clipboard?.write)
+    copied = navigator.clipboard.write([new ClipboardItem({"text/plain": req.then(d =>
+      d.claimed.length ? new Blob([d.claimed.join("\n")], {type: "text/plain"}) : Promise.reject())})]).then(() => true, () => false);
+  const {ok, claimed} = await req, asked = urls.split("\n").length;
+  if (!ok) toast("Gagal menyimpan tanda. Coba lagi.");
   else if (undo) toast("Kelompok dikembalikan ke daftar belum dikirim.");
   else if (!claimed.length) toast("Kelompok ini baru saja disalin anggota tim lain. Ambil kelompok berikutnya.");
   else {
-    await copyText(claimed.join("\n"));
+    const text = claimed.join("\n");
+    if (!(copied && await copied) && !copyFallback(text)) { showMine(text); toast("Salin manual dari kotak kuning."); load(); return; }
+    $("mine").style.display = "none";
     toast(claimed.length < asked ? `${claimed.length} link tersalin. ${asked - claimed.length} lainnya sudah diambil anggota lain.`
                                  : `${claimed.length} link tersalin. Tempel di form submit.`);
   }

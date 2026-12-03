@@ -34,6 +34,7 @@ RECHECK_CONCURRENCY = int(os.environ.get("RECHECK_CONCURRENCY", 20))  # tab terp
 QUEUE_MAX = int(os.environ.get("QUEUE_MAX", 40_000))
 KOMDIGI_URL = "https://trustpositif.komdigi.go.id/assets/db/domains_isp"
 KOMDIGI_DB = DATA / "komdigi.db"
+STOP_FLAG = DATA / "pencarian_dihentikan"  # dihentikan panitia lewat tombol; hanya lanjut kalau tombol ditekan lagi
 PAUSE_FLAG = DATA / "pencarian_dijeda"  # file penanda, agar status jeda bertahan saat restart
 PRIORITY = "CASE source WHEN 'manual' THEN 0 WHEN 'bing' THEN 1 WHEN 'urlscan' THEN 2 WHEN 'crtsh' THEN 3 ELSE 4 END"
 
@@ -178,6 +179,8 @@ def add_urls(urls, source):
 
 
 def discovery_allowed():
+    if STOP_FLAG.exists():
+        return False
     q = queue_size()
     if q == 0 and PAUSE_FLAG.exists():
         PAUSE_FLAG.unlink(); note("Antrean habis, pencarian link dilanjutkan.")
@@ -194,7 +197,10 @@ async def discover_step():
     fn = {"urlscan": lambda: js.from_urlscan(arg, 500), "bing": lambda: js.from_bing(arg),
           "crtsh": lambda: js.from_crtsh(arg)}[src]
     try:
-        note(f"{src} “{arg}”: {add_urls(await asyncio.to_thread(fn), src)} link baru")
+        urls = await asyncio.to_thread(fn)
+        if STOP_FLAG.exists():  # dihentikan saat permintaan masih berjalan: buang hasilnya
+            return
+        note(f"{src} “{arg}”: {add_urls(urls, src)} link baru")
     except Exception as e:
         note(f"{src} “{arg}” gagal: {str(e)[:120]}")
 
@@ -357,7 +363,7 @@ async def api_state():
     return {"counts": counts, "running": state["batch"], "batch_id": bid, "cells": cells, "batches": batches,
             "next_auto": state["next_auto"], "komdigi_updated": state["komdigi_updated"], "log": log[:15],
             "batch_size": BATCH_SIZE, "now": time.time(), "queue_max": QUEUE_MAX,
-            "discovery_paused": PAUSE_FLAG.exists(), "concurrency": CONCURRENCY + RECHECK_CONCURRENCY,
+            "discovery_paused": PAUSE_FLAG.exists(), "discovery_stopped": STOP_FLAG.exists(), "concurrency": CONCURRENCY + RECHECK_CONCURRENCY,
             "inflight": sorted(inflight.items(), key=lambda x: x[1]),
             "sent_n": db.execute("SELECT COUNT(*) FROM sent").fetchone()[0]}
 
@@ -412,6 +418,16 @@ async def api_request():
     asyncio.create_task(run_batch("manual"))
     await asyncio.sleep(0.1)
     return {"ok": True}
+
+
+@app.post("/api/discovery")
+async def api_discovery(on: bool = Form(...)):
+    if on:
+        STOP_FLAG.unlink(missing_ok=True); note("Pencarian link baru dilanjutkan panitia.")
+    else:
+        STOP_FLAG.touch(); note("Pencarian link baru dihentikan panitia. Antrean yang ada tetap dicek.")
+    changed()
+    return {"stopped": STOP_FLAG.exists()}
 
 
 @app.post("/api/check/{domain}")
